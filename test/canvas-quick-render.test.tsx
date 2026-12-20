@@ -57,6 +57,11 @@ describe('Canvas header and status', () => {
     expect(html).toContain('<span>1 line · 6 characters</span>');
     expect(html).toContain('<code>edited</code>');
   });
+
+  it('uses singular and plural counts for one and zero characters', () => {
+    expect(render([code], { savedSource: 'x' })).toContain('<span>1 line · 1 character</span>');
+    expect(render([code], { savedSource: '' })).toContain('<span>1 line · 0 characters</span>');
+  });
 });
 
 describe('Canvas kinds', () => {
