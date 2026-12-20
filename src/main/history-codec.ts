@@ -103,6 +103,8 @@ function recoverThread(value: unknown): Thread {
     if (validated) thread.artifactEdits = validated;
     else delete thread.artifactEdits;
   }
+  // A bad start time never costs the chat; the time is simply not shown.
+  if (thread.created !== undefined && !(number(thread.created) && thread.created > 0 && thread.created <= thread.updated)) delete thread.created;
   if (thread.todos !== undefined && !validTodos(thread.todos)) delete thread.todos;
   if (thread.summary !== undefined && !validSummary(thread.summary)) delete thread.summary;
   if (thread.queued !== undefined && !(Array.isArray(thread.queued) && thread.queued.length > 0 && thread.queued.length <= maxQueued
@@ -207,7 +209,7 @@ export function decodeHistory(raw: string): DecodedHistory {
   const quick = quickOptions(parsed.quickAsk);
   if (Object.hasOwn(parsed, 'quickAsk') && !quick) problem.settingsReset = true;
   data.quickAsk = quick ?? quickDefault;
-  for (const flag of ['sidebarCollapsed', 'firstRun', 'useMemory', 'approveReads', 'browsePages', 'driveTasks', 'spellcheck', 'vimKeys'] as const) {
+  for (const flag of ['sidebarCollapsed', 'firstRun', 'useMemory', 'approveReads', 'browsePages', 'driveTasks', 'spellcheck', 'vimKeys', 'hideFollowUps'] as const) {
     if (Object.hasOwn(parsed, flag) && typeof parsed[flag] !== 'boolean') {
       data[flag] = defaults[flag] ?? false;
       problem.settingsReset = true;

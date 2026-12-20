@@ -14,7 +14,10 @@ export const readingFontNames: Record<ReadingFont, string> = { sans: 'Sans', ser
 export const zoomLevels = [1, 1.25, 1.5, 2] as const;
 export type Zoom = (typeof zoomLevels)[number];
 export type Mode = 'chat' | 'plan' | 'act';
-export type ProviderKind = 'codex' | 'lmstudio' | 'ollama' | 'custom' | 'google' | 'openai' | 'anthropic' | 'openrouter';
+export const hostedProviders = ['openai', 'anthropic', 'google', 'openrouter', 'mistral', 'groq', 'deepseek'] as const;
+/** Fleet and setup also accept a custom server, where a key is optional. */
+export const keyedConnections = [...hostedProviders, 'custom'] as const;
+export type ProviderKind = 'codex' | 'lmstudio' | 'ollama' | (typeof keyedConnections)[number];
 export type LocalProviderKind = 'lmstudio' | 'ollama';
 export function isLocalProvider(value: unknown): value is LocalProviderKind {
   return value === 'lmstudio' || value === 'ollama';
@@ -85,6 +88,7 @@ export interface Connection {
 
 // These model choices can search even when no search field appears in the request.
 export function requiresWebSearch(kind: ProviderKind, model: string) {
+  if (kind === 'groq' && /^groq\/compound(?:-mini)?$/i.test(model)) return true;
   if (kind === 'openrouter' && /:online(?:$|:)|^perplexity\/sonar(?:$|[-:])/i.test(model)) return true;
   return (kind === 'openai' || kind === 'openrouter') && /(?:^|\/)gpt-[^/]+-search-(?:api|preview)(?:$|[-:])/i.test(model);
 }
@@ -100,11 +104,12 @@ export function webSearchProblem(kind: ProviderKind, model: string): string | un
   // Anthropic and Gemini search through their own APIs. See native-search.ts.
   if (kind === 'anthropic' || kind === 'google') return undefined;
   if (kind === 'codex') return 'Web search is not available with the CLI connection.';
+  if (requiresProviderKey(kind)) return 'Web search is not available with this connection.';
   return 'Local and custom servers do not search the web.';
 }
 
 export function requiresProviderKey(kind: ProviderKind) {
-  return kind === 'openai' || kind === 'anthropic' || kind === 'openrouter' || kind === 'google';
+  return (hostedProviders as readonly string[]).includes(kind);
 }
 
 export const presets: Record<ProviderKind, { label: string; url: string }> = {
@@ -115,6 +120,9 @@ export const presets: Record<ProviderKind, { label: string; url: string }> = {
   google: { label: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai' },
   openai: { label: 'OpenAI', url: 'https://api.openai.com/v1' },
   anthropic: { label: 'Anthropic', url: 'https://api.anthropic.com/v1' },
+  mistral: { label: 'Mistral', url: 'https://api.mistral.ai/v1' },
+  groq: { label: 'Groq', url: 'https://api.groq.com/openai/v1' },
+  deepseek: { label: 'DeepSeek', url: 'https://api.deepseek.com' },
   openrouter: { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
 };
 
@@ -209,6 +217,8 @@ export const defaultContinuity: ContinuitySettings = { autoContinue: true, stall
 export interface ReplyUsage {
   input?: number; output?: number; cached?: number; total?: number;
   credits?: number; estimatedUsd?: number;
+  /** Estimated at the same standard rates: what the cached input would have cost at the full input price. */
+  savedUsd?: number;
 }
 
 export type HistoryPreview = {
@@ -217,6 +227,8 @@ export type HistoryPreview = {
 
 export interface Message {
   usage?: ReplyUsage;
+  /** Name of the connection that answered, kept so the chat still says who answered after it changes. */
+  provider?: string;
   relay?: import('./relay').RelayReceipt[];
   id: string;
   /** Context from another session, not a proposal to act in this one. */
@@ -244,6 +256,8 @@ export interface Message {
   /** The step limit paused this reply, so the owner must send a message to continue. */
   pausedAtLimit?: boolean;
   budgetReached?: boolean;
+  /** The provider stopped this reply at its output limit. The text is kept, and it is not complete. */
+  outputLimit?: boolean;
   /** Pin a manual continuation to the provider and model that produced the partial reply. */
   budgetSource?: string;
   resumed?: boolean;
@@ -284,6 +298,8 @@ export interface Thread extends Partial<ChatTree> {
   id: string;
   title: string;
   mode: Mode;
+  /** When the chat started. Absent on chats saved before Orbit kept it. */
+  created?: number;
   updated: number;
   pinned?: boolean;
   archived?: boolean;
@@ -358,6 +374,8 @@ export interface AppData {
   spellcheck?: boolean;
   /** Vim-style Normal and Insert modes in the message box. */
   vimKeys?: boolean;
+  /** Turn off the two suggested follow-up questions under a finished chat reply. */
+  hideFollowUps?: boolean;
   continuity?: ContinuitySettings;
   externalPolicy?: import('./preferences').Options['policy'];
   memory?: MemoryItem[];
@@ -367,6 +385,7 @@ export interface AppData {
   canvasWidth?: number;
 }
 export interface InitialData extends AppData {
+  chatDrafts?: [string, string][];
   whatsNew: { show: boolean; available: boolean };
 }
 export type PhoneHealth = { status: 'unreachable' | 'running' | 'paired'; version?: string };
@@ -412,9 +431,13 @@ export interface Orbit {
   showHistoryFile(): Promise<Reply<void>>;
   quickPreferences(options: QuickOptions): Promise<Reply<{ options: QuickOptions; notice?: string }>>;
   quickInfo(): Promise<Reply<QuickInfo>>;
+  quickDraft(text: string): Promise<Reply<void>>;
   quickResize(height: number): Promise<Reply<void>>;
   quickHide(): Promise<Reply<void>>;
-  quickSend(text: string): Promise<Reply<Thread>>;
+  quickSend(text: string, snip?: string): Promise<Reply<Thread>>;
+  quickDropSnip(): Promise<Reply<void>>;
+  /** A new snip for Quick ask, or why the snip couldn't be taken. */
+  onQuickSnip(listener: (file: Attachment | undefined, problem?: string) => void): () => void;
   quickStop(): Promise<Reply<void>>;
   quickOpen(id: string): Promise<Reply<void>>;
   onQuickShown(listener: () => void): () => void;
@@ -426,10 +449,12 @@ export interface Orbit {
   onDictation(listener: (event: DictationEvent) => void): () => void;
   openMicrophoneSettings(): Promise<Reply<void>>;
   initial(): Promise<Reply<InitialData>>;
+  chatDraft(slot: string, text: string): Promise<Reply<void>>;
   updateReady(): Promise<Reply<boolean>>;
   onUpdateReady(listener: (ready: boolean) => void): () => void;
   restartToUpdate(hasDrafts: boolean): Promise<Reply<void>>;
   dismissWhatsNew(): Promise<Reply<void>>;
+  setInterfaceLanguage(language: 'en' | 'zh-CN'): Promise<Reply<void>>;
   setTheme(theme: Theme): Promise<Reply<void>>;
   setAccent(accent: Accent): Promise<Reply<void>>;
   setReadingFont(font: ReadingFont): Promise<Reply<void>>;
@@ -493,6 +518,8 @@ export interface Orbit {
   remember(text: string): Promise<Reply<MemoryItem>>;
   copy(text: string): Promise<Reply<void>>;
   proposeSave(text: string, format: 'code' | 'markdown'): Promise<Reply<{ id: string; path: string } | undefined>>;
+  /** Rebuilds the reviewed screenshot table from the saved chat and asks where to save it. */
+  proposeScreenshotSave(threadId: string, answerId: string): Promise<Reply<{ id: string; path: string } | undefined>>;
   decideSave(id: string, approved: boolean): Promise<Reply<void>>;
   chooseWorkspace(id: string): Promise<Reply<Thread>>;
   compact(thread: string): Promise<Reply<Thread>>;
@@ -512,6 +539,7 @@ export interface Orbit {
   pluginEnabled(name: string, value: boolean): Promise<Reply<PluginInfo[]>>;
   removePlugin(name: string): Promise<Reply<PluginInfo[]>>;
   spellcheck(value: boolean): Promise<Reply<void>>;
+  hideFollowUps(value: boolean): Promise<Reply<void>>;
   vimKeys(value: boolean): Promise<Reply<void>>;
   /** Save the follow-ups waiting in a chat, oldest first. */
   setQueued(threadId: string, values: string[]): Promise<Reply<void>>;
@@ -557,6 +585,8 @@ export interface Orbit {
   fleetDecide(id: string, approvalId: string, approved: boolean): Promise<Reply<void>>;
   fleetCheckGoal(plan: import('./fleet-plan').FleetPlan, model: string): Promise<Reply<{ id: string; commit: string }>>;
   fleetForgetGoal(): Promise<Reply<void>>;
+  fleetDraftGoal(goal: string, folder: string, model: string): Promise<Reply<import('./fleet-plan').FleetPlan>>;
+  fleetCombineGoal(id: string): Promise<Reply<import('./fleet-types').FleetGoalCombine>>;
   fleetStartGoal(id: string): Promise<Reply<string>>;
   fleetStopGoal(id: string): Promise<Reply<void>>;
   fleetGoalEdit(id: string): Promise<Reply<WorkspaceChange>>;

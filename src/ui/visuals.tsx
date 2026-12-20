@@ -1,3 +1,7 @@
+import { useSyncExternalStore } from 'react';
+import { subscribeLocale, localeVersion } from './locale';
+import * as en from './locales/en';
+import { message as uiText } from './locale';
 import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import type { Options } from 'react-markdown';
 import type { Attachment } from '../shared';
@@ -22,6 +26,7 @@ const paths = {
   retry: 'M20 6v5h-5m4.5-1a7.5 7.5 0 1 0-1.2 6.4',
   edit: 'm4 16 12-12 4 4L8 20H4zm10-10 4 4',
   rewind: 'M4 6v5h5m-4.5-1a7.5 7.5 0 1 1 1.2 6.4',
+  keyboard: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10',
   plus: 'M12 5v14M5 12h14', task: 'M7 6h13M7 12h13M7 18h13M3 6h.01M3 12h.01M3 18h.01',
   search: 'm20 20-4.4-4.4M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z', chat: 'M4 5h16v11H9l-5 4V5Z',
   gear: 'M10 3h4l1 3 2 1 3-.5 2 3.5-2 2v1.5l2 2-2 3.5-3-.5-2 1-1 2.5h-4l-1-2.5-2-1-3 .5-2-3.5 2-2V12l-2-2 2-3.5 3 .5 2-1zM15 12a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z',
@@ -29,7 +34,7 @@ const paths = {
   copy: 'M8 8h12v12H8zM4 16V4h12', file: 'M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6',
   bolt: 'm13 2-8 12h6l-1 8 9-12h-6l1-8Z', book: 'M3 4h7l2 2 2-2h7v15h-7l-2 2-2-2H3zM12 6v15',
   bulb: 'M9 18h6m-5 3h4M9 15c0-2-4-3-4-7a7 7 0 1 1 14 0c0 4-4 5-4 7', code: 'm8 7-5 5 5 5m8-10 5 5-5 5',
-  folder: 'M3 6h7l2 2h9v12H3z', phone: 'M7 2h10v20H7zM11 18h2', check: 'm5 12 4 4L19 6',
+  image: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15 9h.01', folder: 'M3 6h7l2 2h9v12H3z', phone: 'M7 2h10v20H7zM11 18h2', check: 'm5 12 4 4L19 6',
   more: 'M5 12h.01M12 12h.01M19 12h.01', sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2m0-14-2 2M7 17l-2 2',
 } as const;
 export type IconName = keyof typeof paths;
@@ -53,8 +58,8 @@ export function Mark({ size = 22, orbiting = false }: { size?: number; orbiting?
 }
 
 export function OrbitIndicator({ writing = false, size = 22 }: { writing?: boolean; size?: number }) {
-  return <span className="orbit-indicator" role="status" aria-label={writing ? 'Orbit is writing' : 'Thinking'}>
-    <Mark size={size} orbiting/><span className="orbit-fallback" aria-hidden="true">{writing ? 'Writing' : 'Thinking'}</span>
+  return <span className="orbit-indicator" role="status" aria-label={writing ? uiText(en.orbit_is_writing) : uiText(en.thinking)}>
+    <Mark size={size} orbiting/><span className="orbit-fallback" aria-hidden="true">{writing ? uiText(en.writing) : uiText(en.thinking)}</span>
   </span>;
 }
 
@@ -72,17 +77,17 @@ function CopyButton({ read, label, name }: { read: () => string; label: string; 
   return <>
     <button className="text-action" aria-label={name ?? label} type="button" onClick={() => void copy()}>
       {copied ? <Icon name="check" size={16}/> : <Icon name="copy" size={16}/>}
-      <span aria-hidden="true">{copied ? 'Copied' : label}</span>
+      <span aria-hidden="true">{copied ? uiText(en.copied) : label}</span>
     </button>
-    <span className="visually-hidden" role="status" aria-live="polite">{copied ? 'Copied' : ''}</span>
+    <span className="visually-hidden" role="status" aria-live="polite">{copied ? uiText(en.copied) : ''}</span>
   </>;
 }
 
 function TableBlock({ children }: { children: ReactNode }) {
   const table = useRef<HTMLTableElement>(null);
   return <div className="markdown-table">
-    <div className="table-copy"><CopyButton label="Copy as CSV" read={() => table.current ? toCsv(table.current) : ''}/></div>
-    <div className="table-wrap" tabIndex={0} role="region" aria-label="Table"><table ref={table}>{children}</table></div>
+    <div className="table-copy"><CopyButton label={uiText(en.copy_as_csv)} read={() => table.current ? toCsv(table.current) : ''}/></div>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={uiText(en.table)}><table ref={table}>{children}</table></div>
   </div>;
 }
 
@@ -91,18 +96,18 @@ function CodeBlock({ code, language, save, canvas }: {
 }) {
   const [wrap, setWrap] = useState(false);
   return <div className="code-block"><div className="code-head"><span>{language}</span><div>
-    <CopyButton label="Copy" name={language && language !== 'text' ? 'Copy ' + language + ' code' : 'Copy code'} read={() => code}/>
-    {save && <button className="text-action" type="button" onClick={() => save(code)}>Save</button>}
-    {canvas && <button className="text-action" type="button" onClick={canvas}>Canvas</button>}
+    <CopyButton label={uiText(en.copy)} name={language && language !== 'text' ? uiText(en.l10n_copy_0_code, language) : uiText(en.copy_code)} read={() => code}/>
+    {save && <button className="text-action" type="button" onClick={() => save(code)}>{uiText(en.save)}</button>}
+    {canvas && <button className="text-action" type="button" onClick={canvas}>{uiText(en.canvas)}</button>}
     <details>
-      <summary className="icon-plain" aria-label="Code options" title="Code options"><Icon name="more" size={16}/></summary>
+      <summary className="icon-plain" aria-label={uiText(en.code_options)} title={uiText(en.code_options)}><Icon name="more" size={16}/></summary>
       <div className="flyout"><button type="button" onClick={event => {
         setWrap(value => !value);
         const details = event.currentTarget.closest('details');
         if (details) details.open = false;
-      }}>{wrap ? 'Turn off line wrap' : 'Wrap lines'}</button></div>
+      }}>{wrap ? uiText(en.turn_off_line_wrap) : uiText(en.wrap_lines)}</button></div>
     </details>
-  </div></div><pre tabIndex={0} role="region" aria-label={language ? language + ' code' : 'Code'} className={wrap ? 'wrap-code' : ''}><code><Syntax code={code} language={language}/></code></pre></div>;
+  </div></div><pre tabIndex={0} role="region" aria-label={language ? uiText(en.l10n_0_code, language) : uiText(en.code)} className={wrap ? 'wrap-code' : ''}><code><Syntax code={code} language={language}/></code></pre></div>;
 }
 
 /** Name an image without alt text after its file, so it is never announced as a bare "Image". */
@@ -130,6 +135,7 @@ const MathMessage = lazy(async () => {
 });
 
 export const RenderMessage = memo(function RenderMessage(props: MessageProps) {
+  useSyncExternalStore(subscribeLocale, localeVersion, localeVersion);
   if (props.streaming) return streamingBlocks(props.text).map((text, index) =>
     <RenderMessage key={index} text={text}/>);
   if (!/\$|\\[([]/.test(props.text)) return <MessageMarkdown {...props}/>;
@@ -143,11 +149,11 @@ function MessageMarkdown({ text, save, canvas, math, photos, openPhoto }: Messag
     button: ({ node, children }) => {
       const number = Number(node?.properties.value);
       const file = photos?.get(number);
-      return file && openPhoto ? <button type="button" className="photo-reference" aria-label={'Open photo ' + number}
+      return file && openPhoto ? <button type="button" className="photo-reference" aria-label={uiText(en.l10n_open_photo_0, number)}
         onClick={() => openPhoto(file)}>{children}</button> : <>{children}</>;
     },
     a: ({ children }) => <span className="text-link">{children}</span>,
-    img: ({ alt, src }) => <span className="muted">{alt || imageName(src) || 'Image'}</span>,
+    img: ({ alt, src }) => <span className="muted">{alt || imageName(src) || uiText(en.image)}</span>,
     table: ({ children }) => <TableBlock>{children}</TableBlock>,
     pre: ({ node, children }) => {
       const child = node?.children[0];
@@ -171,12 +177,12 @@ const thoughtToggle = {
 export function ThoughtLine({ text, milliseconds, running }: { text?: string; milliseconds?: number; running?: boolean }) {
   const [open, setOpen] = useState(false);
   const panel = useId();
-  if (running) return <div className="thought-line" aria-hidden="true">Thinking</div>;
+  if (running) return <div className="thought-line" aria-hidden="true">{uiText(en.thinking)}</div>;
   if (!text) return null;
   const seconds = Math.round((milliseconds ?? 0) / 1000);
   return <div className="thought-line" style={{ display: 'block' }}>
     <button type="button" style={thoughtToggle} aria-expanded={open} aria-controls={panel} onClick={() => setOpen(value => !value)}>
-      {(milliseconds ?? 0) < 2000 ? 'Thought for a moment' : 'Thought for ' + seconds + ' seconds'}
+      {(milliseconds ?? 0) < 2000 ? uiText(en.thought_for_a_moment) : uiText(en.l10n_thought_for_0_seconds, seconds)}
       <Icon name="down" size={14}/></button>
     <div id={panel} className="thought-text scroll" hidden={!open}>{text}</div>
   </div>;

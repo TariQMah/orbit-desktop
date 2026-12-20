@@ -6,9 +6,21 @@ const assert = require('node:assert/strict');
 const root = resolve('.cache');
 const profile = app.commandLine.getSwitchValue('user-data-dir');
 const stage = app.commandLine.getSwitchValue('stage');
+const drafts = stage.startsWith('drafts-') && require('./drafts-fixture.cjs')();
 const photoBatches = stage.startsWith('photo-batch') && require('./photo-batch-fixture.cjs')();
 const providerRelay = stage === 'provider-relay' && require('./relay-fixture.cjs')();
 assert.ok(dirname(profile) === root && basename(profile).startsWith('continuity-test-'));
+if (process.env.ORBIT_HEADLESS === '1') {
+  // A local run on a desktop someone is using: nothing may appear, take focus or notify.
+  // Fixtures that need a file replace the dialog again after this.
+  const { BrowserWindow, Notification, dialog, shell } = require('electron');
+  for (const name of ['show', 'showInactive', 'focus', 'moveTop', 'flashFrame']) BrowserWindow.prototype[name] = () => undefined;
+  Notification.prototype.show = () => undefined;
+  const refused = name => async () => { console.log('Headless run refused', name); return { canceled: true, filePaths: [], response: 0 }; };
+  for (const name of ['showOpenDialog', 'showSaveDialog', 'showMessageBox']) dialog[name] = refused(name);
+  dialog.showErrorBox = (title, content) => console.log('Headless error box', title, content);
+  for (const name of ['openExternal', 'openPath', 'showItemInFolder']) shell[name] = refused(name);
+}
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.once('browser-window-created', (_event, win) => {
@@ -17,7 +29,8 @@ app.once('browser-window-created', (_event, win) => {
   win.setSkipTaskbar(true);
   win.setOpacity(0);
   win.webContents.once('did-finish-load', () => check(win).catch(error => {
-    console.error(stage, error.message);
+    // The stack names the failing check; the message alone ("false !== true") does not.
+    console.error(stage, error.stack || error.message);
     app.exit(1);
   }));
 });
@@ -65,6 +78,46 @@ async function check(win) {
     await until(`[...document.querySelectorAll('.answer')].at(-1)?.textContent.includes('A clear')`, 'first delta');
   };
   const saved = async () => JSON.parse(await readFile(join(profile, 'orbit-v1.json'), 'utf8'));
+  // ORBIT_SHOWCASE=<folder>: also save a 1280 by 800 picture at twice the pixels for the README and site.
+  const showcase = async name => {
+    if (!process.env.ORBIT_SHOWCASE) return;
+    // The test project lives in this PC's profile folder. Show a sample path, and never save a picture that
+    // still names the account or its home folder anywhere on the page.
+    const sample = (folders, names) => {
+      const swap = text => folders.reduce((value, folder, index) =>
+        value.split(folder).join(names[index]).split(folder.replaceAll('\\', '/')).join(names[index]), text);
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) node.nodeValue = swap(node.nodeValue);
+      // Tooltips and labels carry the same paths.
+      for (const element of document.body.querySelectorAll('*')) {
+        for (const attribute of [...element.attributes]) if (attribute.name !== 'class') attribute.value = swap(attribute.value);
+      }
+    };
+    await run('(' + sample + ')(' + JSON.stringify([join(profile, 'goal-project'), profile]) + ','
+      + JSON.stringify(['D:\\Projects\\field-notes', 'D:\\Projects']) + ')');
+    const os = require('node:os');
+    const page = (await run('document.documentElement.outerHTML')).toLowerCase();
+    for (const secret of [os.homedir(), os.homedir().replaceAll('\\', '/'), os.userInfo().username]) {
+      if (secret && page.includes(secret.toLowerCase())) {
+        const where = await run(`[...document.querySelectorAll('body *')].filter(node => !node.children.length &&
+          (node.textContent + ' ' + [...node.attributes].map(a => a.value).join(' ')).toLowerCase().includes(${JSON.stringify(secret.toLowerCase())}))
+          .map(node => node.tagName + '.' + node.className).slice(0, 5)`);
+        throw new Error('The showcase page shows this PC\'s account in ' + where.join(', ') + '. Nothing was saved.');
+      }
+    }
+    const protocol = contents.debugger;
+    protocol.attach();
+    try {
+      await protocol.sendCommand('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+      await run('document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))');
+      await delay(500);
+      const { data } = await protocol.sendCommand('Page.captureScreenshot', { format: 'png', fromSurface: true });
+      await writeFile(join(process.env.ORBIT_SHOWCASE, name + '.png'), Buffer.from(data, 'base64'));
+    } finally {
+      await protocol.sendCommand('Emulation.clearDeviceMetricsOverride');
+      protocol.detach();
+    }
+  };
   if (providerRelay) return providerRelay({ win, run, contents, click, until, wait, saved });
   if (stage === 'setup-connect' || stage === 'setup-skip') {
     await until("document.querySelectorAll('.provider-choice').length === 3", 'three routes');
@@ -97,7 +150,10 @@ async function check(win) {
     return win.close();
   }
   await until(`!!document.querySelector('textarea[aria-label="Message Orbit"]')`, 'composer');
+  if (drafts) return drafts({ win, run, contents, click, until, wait, saved, stage });
   if (stage === 'fleet-plan') return require('./fleet-plan-fixture.cjs')({ win, run, click, until });
+  if (stage === 'goal-combine') return require('./goal-combine-fixture.cjs')({ win, run, click, until, profile, showcase });
+  if (stage === 'error-paths') return require('./error-paths-fixture.cjs')({ win, run, contents, click, until });
   if (stage.startsWith('history-')) return require('./history-import-fixture.cjs')({ win, run, click, until, saved, profile, stage });
   const dropReceipts = (first, count) => run(`(() => {
     const dataTransfer = new DataTransfer();
@@ -116,6 +172,36 @@ async function check(win) {
     window.dispatchEvent(new DragEvent('drop', { dataTransfer }));
   })()`);
   if (photoBatches) return photoBatches({ win, run, contents, click, until, wait, saved, dropReceipts, stage });
+  if (stage === 'photo-results') {
+    // Screenshots to a receipts table: preset, one request, review against photo numbers, then an approved CSV.
+    const target = join(profile, 'receipts.csv');
+    require('electron').dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+    await dropReceipts(1, 3);
+    await until("!!document.querySelector('.upload-review input')", 'ready to review');
+    await click('.upload-review input');
+    const preset = "[...document.querySelectorAll('.screenshot-presets button')].find(b => b.textContent === 'Receipts')";
+    await until('!!' + preset, 'receipts preset');
+    await run(preset + '.click()');
+    await until(`document.querySelector('textarea[aria-label="Message Orbit"]').value.startsWith('List each receipt once.')`, 'editable preset');
+    await until("!!document.querySelector('[aria-label=\"Send message\"]:enabled')", 'ready to share');
+    await click('[aria-label="Send message"]');
+    await until("document.querySelectorAll('.screenshot-review tbody tr').length === 3", 'three reviewed rows', 30_000);
+    // Start the picture at the question, so the photos it asked about are in view.
+    if (process.env.ORBIT_SHOWCASE) await run("document.querySelector('[data-message-id]')?.scrollIntoView({ block: 'start' })");
+    await showcase('screenshot-results');
+    assert.deepEqual(await run("Array.from(document.querySelectorAll('.screenshot-review tbody tr:nth-child(2) td'), c => c.textContent)"),
+      ['2', 'Inferred: Metro', 'Not visible', '2.10', 'EUR']);
+    await run("document.querySelector('.screenshot-review-head button').focus()");
+    await click('.screenshot-review-head button');
+    await until(`!!document.querySelector('[aria-label="Approve file export"] .primary')`, 'export approval');
+    assert.equal(await run(`document.querySelector('[aria-label="Approve file export"] .path-text').textContent`), target);
+    await click('[aria-label="Approve file export"] .primary');
+    await wait(() => readFile(target, 'utf8').then(() => true, () => false), 'saved CSV');
+    assert.equal(await readFile(target, 'utf8'), '\ufeff"Photo","Merchant","Date","Total","Currency"\r\n'
+      + '"1","Corner Books","2026-12-01","12.40","EUR"\r\n"2","Inferred: Metro","Not visible","2.10","EUR"\r\n'
+      + '"3","Market Hall","2026-12-03","8.75","EUR"\r\n');
+    return win.close();
+  }
   if (stage === 'photo-answer') {
     for (let batch = 1; batch <= 4; batch++) {
       await dropReceipts(10 * (batch - 1) + 1, 10);
@@ -144,8 +230,9 @@ async function check(win) {
     await until("!!document.querySelector('.photo-trim') && !!document.querySelector('.upload-review')", '214 local photos', 60_000);
     assert.match(await run("document.querySelector('.upload-review').textContent"), /214 files on this PC/);
     assert.equal(await run("!!document.querySelector('.upload-review input')"), false);
-    assert.equal(await run("document.querySelector('.send-button').disabled"), true);
-    assert.equal(await run("document.querySelectorAll('.photo-stack img').length"), 3);
+    // Thumbnails and the send state settle after the review appears; on a loaded runner that can take a frame or two.
+    await until("document.querySelector('.send-button').disabled === true", 'send waits for the review');
+    await until("document.querySelectorAll('.photo-stack img').length === 3", 'three stacked thumbnails');
     win.setContentSize(800, 600);
     contents.setZoomFactor(2);
     await until("innerWidth <= 405 && innerHeight <= 305 && matchMedia('(forced-colors:active)').matches", 'small high contrast viewport');
@@ -189,8 +276,7 @@ async function check(win) {
     assert.equal(await run("document.querySelector('.upload-review input').checked"), false);
     assert.match(await run("document.querySelector('.upload-review').textContent"),
       /Share 10 files with Local model at photos\.invalid for up to six turns/);
-    await run("document.querySelector('.upload-review input').focus()");
-    assert.equal(await run("document.activeElement.matches('.upload-review input')"), true);
+    await until("(document.querySelector('.upload-review input').focus(), document.activeElement.matches('.upload-review input'))", 'review checkbox focus');
     await assertDisclosureVisible();
     await click('[aria-label="Remove all 10 photos"]');
     await until("!document.querySelector('.upload-list')", 'selection cleared');

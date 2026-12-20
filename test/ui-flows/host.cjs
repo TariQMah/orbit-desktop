@@ -1,0 +1,172 @@
+// Unshipped Electron entry point. Only the window/preload under test sees this IPC map.
+// No profile, clipboard, captures, model server, phone listener or native credentials are used.
+const { app, BrowserWindow, ipcMain, protocol, session } = require('electron');
+const assert = require('node:assert/strict');
+const { readFile } = require('node:fs/promises');
+const { resolve, relative, extname, isAbsolute } = require('node:path');
+const { encodeChatCode, decodeChatBackup, mergeChats } = require('../../.cache/ui-flows/codec.cjs');
+const demoPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AP/MAP8HZALLHq9xLwAAAABJRU5ErkJggg==', 'base64');
+const root = resolve(__dirname, '../../dist/ui');
+const fresh = () => ({firstRun:true, theme:'dark', connections:[], threads:[], prompts:[], personas:[], whatsNew:{available:false, show:false}});
+const state = fresh();
+const phone = {available:true,enabled:true,listening:true,hosts:['127.0.0.1'],port:19881,devices:[],folders:[]};
+const stats = {calls:[], clipboard:'', network:[], languages:[], phoneCode:'', quickQuestions:[]};
+const flow = process.argv.find(value => value.startsWith('--flow='))?.slice('--flow='.length);
+if (flow === 'summary-locale') {
+  const text='The museum visit starts in the courtyard.';
+  state.firstRun=false;
+  state.threads=[{id:'museum-summary',title:'Museum notes',updated:1,mode:'chat',steps:[],
+    summary:{text,replaced:1},messages:[{id:'summary',role:'assistant',notice:'summary',text}]}];
+}
+if (flow === 'backup-import') {
+  state.firstRun = false;
+  state.activeConnection = 'museum';
+  state.connections = [{id:'museum',name:'Museum local',kind:'lmstudio',model:'Museum fixture',url:'http://127.0.0.1:1234/v1'}];
+  state.threads = [
+    {id:'original',title:'Original notebook',updated:3,mode:'chat',connectionId:'museum',model:'Museum fixture',steps:[],
+      messages:[{id:'original-question',role:'user',text:'Where is the map?'},{id:'original-reply',role:'assistant',text:'The map is by the entrance.',status:'done'}]},
+    {id:'tickets',title:'Ticket notes',updated:2,mode:'chat',connectionId:'museum',model:'Museum fixture',steps:[],
+      messages:[{id:'tickets-question',role:'user',text:'When is the next tour?'}]},
+  ];
+}
+const first = {id:'import-statue',title:'Statue notes',updatedAtEpochMs:6,
+  messages:[{role:'user',content:'Read the plaque.',status:'DONE'},{role:'assistant',content:'Bronze, nineteenth century.',status:'DONE'}]};
+const second = {id:'import-telescope',title:'Telescope notes',updatedAtEpochMs:5,
+  messages:[{role:'user',content:'Where is the telescope?',status:'DONE'},{role:'assistant',content:'In the astronomy gallery.',status:'DONE'}]};
+const backup = (conversations) => JSON.stringify({format:'hydrogen-chat-backup',version:1,conversations});
+const samples = {
+  damaged: backup([first,{id:second.id,title:second.title,updatedAtEpochMs:second.updatedAtEpochMs}]),
+  corrected: backup([first,second]),
+};
+let resolvePick;
+let notifyPick;
+const quickFailure = flow === 'quick-request-error' || flow === 'quick-request-error-empty' ? 'request' : flow === 'quick-reply-error' ? 'reply' : undefined;
+let releaseQuickFailure;
+let window;
+const register = (name, fn) => ipcMain.handle('orbit:' + name, (event,...args) => {
+  assert.equal(event.sender,window.webContents);
+  stats.calls.push(name);
+  return fn(...args);
+});
+const handle = (name, fn) => register(name, (...args) => ({ok:true,value:fn(...args)}));
+handle('initial',()=>state);
+handle('chatDraft',()=>undefined);
+if (flow === 'backup-import') register('importBackup',async ()=>{
+  assert.equal(resolvePick,undefined);
+  const picked = await new Promise(resolve => {
+    resolvePick = resolve;
+    notifyPick?.();
+    notifyPick = undefined;
+  });
+  if (picked === 'cancel') return {ok:true,value:undefined};
+  assert.ok(Object.hasOwn(samples,picked));
+  try {
+    const imported = decodeChatBackup(samples[picked]);
+    const merged = mergeChats(state.threads,imported);
+    state.threads = merged.threads;
+    return {ok:true,value:{added:merged.added,skipped:merged.skipped,data:state}};
+  } catch(error) {
+    // The trusted app channel returns a plain Error's message, not its stack.
+    if (!(error instanceof Error)) throw error;
+    return {ok:false,error:error.message};
+  }
+});
+handle('interfaceLanguage',locale=>{assert.ok(['en','zh-CN'].includes(locale));stats.languages.push(locale);});
+handle('updateReady',()=>false);
+handle('phoneStatus',()=>phone);
+handle('ollamaStatus',()=>({state:'running',models:['Museum fixture']}));
+handle('probeLocal',()=>['Museum fixture']);
+// Closing Settings resets the preview. This offline fixture never enables Drive.
+handle('driveEnable',enabled=>{assert.equal(enabled,false);});
+handle('testConnection',(connection,key)=>{ assert.equal(connection.model,'Museum fixture'); assert.ok(!key); return 'The in-process model is ready.'; });
+handle('saveConnection',(connection,key)=>{ assert.ok(!key); assert.ok(['lmstudio','ollama'].includes(connection.kind)); const next={...connection,id:'museum'}; state.connections=[next]; state.activeConnection=next.id; state.firstRun=false; return next; });
+handle('create',mode=>{assert.equal(mode,'chat'); const thread={id:'tour',title:'Museum tour',updated:1,mode,messages:[],steps:[],connectionId:'museum',model:'Museum fixture'}; state.threads=[thread]; return thread;});
+handle('send',(id,text,options)=>{const thread=state.threads.find(t=>t.id===id); assert.ok(thread); assert.deepEqual(options.uploads,[]); assert.equal(text,'Which room has the sundial?');
+  thread.messages.push({id:'question',role:'user',text},{id:'answer',role:'assistant',text:'The sundial is in room 7.',status:'complete'}); return thread;});
+handle('copyChatCode', id=> {stats.clipboard=encodeChatCode(state.threads.find(t=>t.id===id));});
+handle('quickInfo',()=>({theme:'dark',model:'Museum fixture',draft:stats.quickDraft}));
+handle('quickDraft',text=>{stats.quickDraft=text;});
+handle('quickResize',()=>undefined);
+register('quickSend', async input => {
+  if (!quickFailure) {
+    const {text,snip} = input;
+    assert.equal(text,'What is in this picture?');
+    assert.equal(snip,'sample');
+    return {ok:true,value:{id:'snip-thread',mode:'chat',messages:[{id:'sq',role:'user',text},{id:'sa',role:'assistant',text:'A painted sundial.'}]}};
+  }
+  assert.equal(typeof input, 'string');
+  const number = stats.quickQuestions.push(input);
+  const threadId = 'quick-thread-' + number;
+  const messageId = 'quick-reply-' + number;
+  if (number === 1) {
+    // This never resolves on a timer. The driver releases it after the second draft is visible.
+    await new Promise(resolve => {
+      releaseQuickFailure = resolve;
+      window.webContents.send('orbit:stream', {threadId,messageId,waiting:true});
+    });
+    window.webContents.send('orbit:stream', {threadId,messageId,done:true});
+    if (quickFailure === 'request') return {ok:false,error:'Orbit could not save the reply.'};
+  }
+  const failed = number === 1;
+  return {ok:true,value:{id:threadId,mode:'chat',messages:[
+    {id:'quick-question-' + number,role:'user',text:input},
+    {id:messageId,role:'assistant',text:failed ? '' : 'The sundial is in room 7.',
+      status:failed ? 'error' : 'done',error:failed ? 'The museum model stopped responding.' : undefined},
+  ]}};
+});
+handle('fleetSnapshot',()=>({now:1,concurrency:3,keys:[],tasks:[],totals:{keys:0,ready:0,cooling:0,requests:0,tokens:0,rateLimits:0,running:0,queued:0}}));
+handle('mcpStatus',()=>({servers:[],policies:{}}));
+// Record a mistaken start even if the renderer catches the rejected call. Never launch a task.
+handle('fleetStartGoal',()=>{throw new Error('A preview tried to start a task');});
+handle('fleetPickWorkspace',kind=>{assert.equal(kind,'plan');return 'D:\\MuseumDemo';});
+handle('phonePair',()=>{stats.phoneCode='DEMO-OFFER';phone.offer={qr:stats.phoneCode,expires:Date.now()+300000,fingerprint:'DEMO'};phone.qr={size:1,path:'M0 0h1v1H0z'};return phone;});
+handle('phoneRevoke',id=>{assert.equal(id,'phone-demo');phone.devices=[];return phone;});
+handle('commands',()=>[]);
+handle('dictationProbe',()=>({count:0}));
+handle('skillProblem',()=>undefined);
+handle('quickDropSnip',()=>undefined);
+// Never expose a test-control surface over renderer IPC. Only Playwright's main-process driver owns these.
+app.flowProbe = {
+  stats:()=>structuredClone(stats),
+  threadSnapshot:()=>structuredClone(state.threads),
+  async finishPick(choice) {
+    if (!resolvePick) await new Promise((ready,failed)=>{
+      const timeout=setTimeout(()=>{notifyPick=undefined;failed(new Error('The library did not open its picker'));},5000);
+      notifyPick=()=>{clearTimeout(timeout);ready();};
+    });
+    const resolve=resolvePick;
+    assert.equal(typeof resolve,'function');
+    resolvePick=undefined;
+    resolve(choice);
+  },
+  failQuickRequest() {
+    assert.equal(typeof releaseQuickFailure, 'function', 'The first Quick Ask request must be pending');
+    const release = releaseQuickFailure;
+    releaseQuickFailure = undefined;
+    release();
+  },
+  acceptDemoOffer(code) {assert.equal(code,phone.offer?.qr);delete phone.offer;delete phone.qr;phone.devices=[{id:'phone-demo',name:'Museum phone',fingerprint:'DEMO',added:1,connected:true}];window.webContents.send('orbit:phone');},
+  deliverDemoSnip() {window.webContents.send('orbit:quickSnip',{id:'sample',name:'Museum label.png',type:'image/png',size:demoPng.length});},
+};
+app.enableSandbox();
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('lang','en-US');
+app.commandLine.appendSwitch('disable-background-networking');
+protocol.registerSchemesAsPrivileged([{scheme:'orbit',privileges:{standard:true,secure:true,supportFetchAPI:true}},{scheme:'orbit-file',privileges:{standard:true,secure:true}}]);
+app.whenReady().then(async()=>{
+  const ses=session.fromPartition('ui-flow');
+  ses.setPermissionRequestHandler((_w,_p,answer)=>answer(false));
+  ses.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']}, (request,next)=>{stats.network.push(new URL(request.url).origin);next({cancel:true});});
+  ses.protocol.handle('orbit',async request=>{const url=new URL(request.url); if(url.host!=='app')return new Response(null,{status:404});
+    const file=resolve(root,'.'+decodeURIComponent(url.pathname)); const path=relative(root,file);
+    if(path.startsWith('..')||isAbsolute(path))return new Response(null,{status:404});
+    const type={'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.woff2':'font/woff2'}[extname(file)]??'application/octet-stream';
+    try{return new Response(await readFile(file),{headers:{'Content-Type':type}});}catch{return new Response(null,{status:404});}});
+  ses.protocol.handle('orbit-file',request=>new URL(request.url).pathname==='/sample.thumb.jpg'
+    ? new Response(demoPng,{headers:{'Content-Type':'image/png'}})
+    : new Response(null,{status:404}));
+  window=new BrowserWindow({width:1280,height:840,show:true,webPreferences:{session:ses,contextIsolation:true,sandbox:true,nodeIntegration:false,preload:resolve(__dirname,'../../dist/preload/index.cjs')}});
+  window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  window.webContents.on('will-navigate',event=>event.preventDefault());
+  await window.loadURL('orbit://app/index.html'+(flow === 'snip' || quickFailure ? '?quick-ask' : ''));
+}).catch(error=>{console.error(error);app.exit(1);});

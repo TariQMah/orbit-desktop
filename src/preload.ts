@@ -39,9 +39,16 @@ const orbit: Orbit = {
   showHistoryFile: () => ipcRenderer.invoke('orbit:showHistoryFile'),
   quickPreferences: options => ipcRenderer.invoke('orbit:quickPreferences', options),
   quickInfo: () => ipcRenderer.invoke('orbit:quickInfo'),
+  quickDraft: text => ipcRenderer.invoke('orbit:quickDraft', text),
   quickResize: height => ipcRenderer.invoke('orbit:quickResize', height),
   quickHide: () => ipcRenderer.invoke('orbit:quickHide'),
-  quickSend: text => ipcRenderer.invoke('orbit:quickSend', text),
+  quickSend: (text, snip) => ipcRenderer.invoke('orbit:quickSend', snip ? { text, snip } : text),
+  quickDropSnip: () => ipcRenderer.invoke('orbit:quickDropSnip'),
+  onQuickSnip(listener) {
+    const handler = (_event: unknown, file: unknown, problem: unknown) => listener(file as never, problem as never);
+    ipcRenderer.on('orbit:quickSnip', handler);
+    return () => ipcRenderer.removeListener('orbit:quickSnip', handler);
+  },
   quickStop: () => ipcRenderer.invoke('orbit:quickStop'),
   quickOpen: id => ipcRenderer.invoke('orbit:quickOpen', id),
   onQuickShown(listener) {
@@ -69,6 +76,7 @@ const orbit: Orbit = {
     return () => ipcRenderer.removeListener('orbit:dictation', handler);
   },
   initial: () => ipcRenderer.invoke('orbit:initial'),
+  chatDraft: (slot, text) => ipcRenderer.invoke('orbit:chatDraft', slot, text),
   updateReady: () => ipcRenderer.invoke('orbit:updateReady'),
   onUpdateReady(listener) {
     const handler = (_event: unknown, ready: boolean) => listener(ready);
@@ -77,6 +85,7 @@ const orbit: Orbit = {
   },
   restartToUpdate: hasDrafts => ipcRenderer.invoke('orbit:restartToUpdate', hasDrafts),
   dismissWhatsNew: () => ipcRenderer.invoke('orbit:dismissWhatsNew'),
+  setInterfaceLanguage: language => ipcRenderer.invoke('orbit:interfaceLanguage', language),
   setTheme: theme => ipcRenderer.invoke('orbit:theme', theme),
   setAccent: accent => ipcRenderer.invoke('orbit:accent', accent),
   setReadingFont: font => ipcRenderer.invoke('orbit:readingFont', font),
@@ -147,6 +156,7 @@ const orbit: Orbit = {
   remember: text => ipcRenderer.invoke('orbit:remember', text),
   copy: text => ipcRenderer.invoke('orbit:copy', text),
   proposeSave: (text, format) => ipcRenderer.invoke('orbit:proposeSave', text, format),
+  proposeScreenshotSave: (threadId, answerId) => ipcRenderer.invoke('orbit:proposeScreenshotSave', threadId, answerId),
   decideSave: (id, approved) => ipcRenderer.invoke('orbit:decideSave', id, approved),
   chooseWorkspace: id => ipcRenderer.invoke('orbit:workspace', id),
   compact: thread => ipcRenderer.invoke('orbit:compact', thread),
@@ -164,6 +174,7 @@ const orbit: Orbit = {
   pluginEnabled: (name, value) => ipcRenderer.invoke('orbit:pluginEnabled', name, value),
   removePlugin: name => ipcRenderer.invoke('orbit:removePlugin', name),
   spellcheck: value => ipcRenderer.invoke('orbit:spellcheck', value),
+  hideFollowUps: value => ipcRenderer.invoke('orbit:hideFollowUps', value),
   vimKeys: value => ipcRenderer.invoke('orbit:vimKeys', value),
   setQueued: (id, values) => ipcRenderer.invoke('orbit:setQueued', id, values),
   controls: id => ipcRenderer.invoke('orbit:controls', id),
@@ -204,6 +215,8 @@ const orbit: Orbit = {
   fleetDecide: (id, approvalId, approved) => ipcRenderer.invoke('orbit:fleetDecide', id, approvalId, approved),
   fleetCheckGoal: (plan, model) => ipcRenderer.invoke('orbit:fleetCheckGoal', plan, model),
   fleetForgetGoal: () => ipcRenderer.invoke('orbit:fleetForgetGoal'),
+  fleetDraftGoal: (goal, folder, model) => ipcRenderer.invoke('orbit:fleetDraftGoal', goal, folder, model),
+  fleetCombineGoal: id => ipcRenderer.invoke('orbit:fleetCombineGoal', id),
   fleetStartGoal: id => ipcRenderer.invoke('orbit:fleetStartGoal', id),
   fleetStopGoal: id => ipcRenderer.invoke('orbit:fleetStopGoal', id),
   fleetGoalEdit: id => ipcRenderer.invoke('orbit:fleetGoalEdit', id),

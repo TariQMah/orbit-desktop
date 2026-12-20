@@ -6,13 +6,17 @@ import { RelayReviews } from './relay-reviews';
 import { approvalDeadline, deadline, readBudget, runBudget } from '../time-budget';
 import { bookmark, budgetConnection, checkpointWriter, closingReply, continuationPrompt, discardBookmark, joinContinuation, markBudgetReached, recovery } from './reply-journal';
 import type { ReplyJournal, SendOptions } from '../shared';
+import { screenshotFile, screenshotResult } from '../screenshot-results';
 import { branchSession, sessionGuard, unreferencedUploads } from './session-branch';
 import { forkChat, externalKey, fontsFor, optionsFor, permissions, selectedModel, permissionFor } from '../preferences';
 import { hookFile, runHooks } from './hooks';
 import { actPlan, stillCurrentPlan, taskHookTrust, taskToolInMode } from './task-policy';
 import { app, Notification, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, Tray, nativeImage, nativeTheme, protocol, session, shell, type IpcMainInvokeEvent } from 'electron';
-import { QuickRegistration, quickConflict, quickDefault, quickOptions, quickThread } from '../quick-ask';
+import { QuickRegistration, quickConflict, quickDefault, quickOptions, quickThread, snipConflict, snipOptions, type SnipKey } from '../quick-ask';
+import { chooseRegion, pickFailed } from './quick-snip/picker';
 import { QuickWindow } from './quick-window';
+import { ComposerDrafts } from './composer-drafts';
+import { draftSlot } from '../draft-cache';
 import { createShellWindow } from './window-material';
 import { checkConversation, checkKeyboard, checkNarrowApproval, largeChat, measureLargeChat, namedButtons, waitFor } from './polish-fixture';
 import { restartNote, retryDelayMs } from '../continuity-status';
@@ -49,6 +53,7 @@ import { historyNotice } from '../history-notice';
 import { fileErrorMessage, friendlyError, mainProblemMessage, reachErrorMessage, rendererGoneMessage, rendererUnresponsiveMessage,
   rewindErrorMessage, screenErrorMarker } from '../friendly-error';
 import { whatsNewDecision } from '../whats-new';
+import { nativeText, setNativeLanguage } from './native-text';
 import { defaultData, maskKey, SaveError, Storage, type HistoryStartup } from './storage';
 import { chatFileName, chatMarkdown, chatJson } from '../chat-export';
 import { updateArtifactEdits } from '../artifact-edits';
@@ -86,7 +91,7 @@ import { pluginFixtures } from './plugin-fixture';
 import { mentionedPaths, type SlashCommand } from '../composer';
 import { activeSummary, compactionCut, contextTurns, estimateContext, shouldCompact, summaryInstructions, summaryTurnId, transcriptForSummary } from './compaction';
 import { parseTodos, todoProgress } from '../todos';
-import type { PhoneStatus } from '../shared';
+import type { Attachment, PhoneStatus } from '../shared';
 import { decodeChatBackup, encodeChatCode, decodePersona, decodePrompts, encodePersona, encodePrompts, mergeChats, phoneHealth, validatePrompt } from './phone';
 import { FleetService } from './fleet/service';
 import { fleetFixture } from './fleet/fixture';
@@ -98,7 +103,7 @@ import { fileReviewDialog } from './bridge/file-review-dialog';
 import { PhoneHost } from './bridge/host';
 import { ProtocolError } from './bridge/protocol';
 import { loadBridgeConfig, loadIdentity, qrPath, saveBridgeConfig } from './bridge/store';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { accentNames, presets, requiresProviderKey, readingFontNames, projectColors, themeNames, zoomLevels, type Project, type ProjectColor, type Accent, type ReadingFont, type AppData, type ChatTree, type Connection, type Message, type ProviderKind, type Reply, type Theme, type Thread, type ToolName, type ToolStep, type Zoom } from '../shared';
 
 const milestone = 5;
@@ -109,6 +114,9 @@ const qaFlags = new Set(['--orbit-a11y-0.2', '--orbit-damaged-upgrade', '--orbit
   '--orbit-draft-qa', '--orbit-history-fixture', '--orbit-polish-access', '--orbit-polish-size', '--orbit-screenshots', '--orbit-scroll-qa',
   '--orbit-upgrade-fixture']);
 const fixtureMode = !app.isPackaged && process.argv.some(argument => qaFlags.has(argument) || argument.startsWith('--orbit-capture='));
+/** Unpackaged test runs on a desktop someone is using: render offscreen and never show, focus or notify. */
+const hiddenRun = !app.isPackaged && process.env.ORBIT_HEADLESS === '1';
+const offscreen = fixtureMode || hiddenRun;
 app.commandLine.appendSwitch('disable-background-networking');
 app.commandLine.appendSwitch('disable-component-update');
 app.commandLine.appendSwitch('disable-logging');
@@ -154,6 +162,7 @@ const relayReviews = new RelayReviews(review => {
 });
 let closingUploads = false;
 let state: AppData;
+let drafts: ComposerDrafts;
 let openedHistory: HistoryStartup | undefined;
 let whatsNewPending = false;
 const quickWindow = new QuickWindow();
@@ -161,8 +170,42 @@ const quickHotkey = new QuickRegistration(
   (key, action) => globalShortcut.register(key, action), key => globalShortcut.unregister(key),
   () => {
     if (!state.quickAsk?.enabled || !window || window.isDestroyed()) return;
-    void quickWindow.show(origin, fixtureMode).catch(() => undefined);
+    void quickWindow.show(origin, offscreen).catch(() => undefined);
   });
+const snipHotkey = new QuickRegistration<SnipKey>(
+  (key, action) => globalShortcut.register(key, action), key => globalShortcut.unregister(key), () => void snipToAsk());
+// One snip waits in Quick ask at a time. It is a saved image only once the question is sent.
+let quickSnip: Attachment | undefined;
+let snipping: AbortController | undefined;
+
+async function dropSnip() {
+  const file = quickSnip;
+  quickSnip = undefined;
+  if (file) await uploads.remove(file.id).catch(() => undefined);
+}
+
+/** The owner pressed the snip shortcut: pick a region of the active window, then open Quick ask with it. */
+async function snipToAsk() {
+  if (!state.quickAsk?.enabled || !state.quickAsk.snip || snipping || quickActive || !window || window.isDestroyed()) return;
+  const controller = snipping = new AbortController();
+  try {
+    quickWindow.hide();
+    const region = await chooseRegion(controller.signal, () => driveApps(state.driveApps));
+    if (!region) return;
+    let file: Attachment;
+    try { file = await uploads.add('Snip from ' + region.app + '.png', region.png, true, false, false); }
+    finally { region.png.fill(0); }
+    await dropSnip();
+    quickSnip = file;
+    await quickWindow.show(origin, offscreen);
+    quickWindow.emit('quickSnip', file);
+  } catch {
+    await quickWindow.show(origin, offscreen).catch(() => undefined);
+    quickWindow.emit('quickSnip', undefined, pickFailed);
+  } finally {
+    if (snipping === controller) snipping = undefined;
+  }
+}
 let quickNotice: string | undefined;
 let quickActive: string | undefined;
 let quickLast: string | undefined;
@@ -176,11 +219,11 @@ const driveLauncher = new DriveLauncher((key, action) => globalShortcut.register
     tray.on('click', open);
     return {
       update(status) {
-        tray.setToolTip('Orbit Drive · ' + status);
+        tray.setToolTip(nativeText('Orbit Drive · {0}', nativeText(status)));
         tray.setContextMenu(Menu.buildFromTemplate([
-          { label: 'Drive · ' + status, enabled: false },
-          { label: 'Open Drive Settings', click: open },
-          { label: 'Stop Drive', click: stop },
+          { label: nativeText('Drive · {0}', nativeText(status)), enabled: false },
+          { label: nativeText('Open Drive Settings'), click: open },
+          { label: nativeText('Stop Drive'), click: stop },
         ]));
       },
       close() { tray.destroy(); },
@@ -191,8 +234,7 @@ const driveLauncher = new DriveLauncher((key, action) => globalShortcut.register
     talk.discard();
     drive.stop();
     if (target.isMinimized()) target.restore();
-    target.show();
-    target.focus();
+    if (!hiddenRun) { target.show(); target.focus(); }
     target.webContents.send('orbit:driveSettings');
   }, () => { talk.discard(); drive.stop(); });
 let changingDriveLauncher = false;
@@ -671,9 +713,9 @@ type ReplyBranch = { parentId: string | null; previous?: string; hint?: string;
   comparison?: { originalId: string; candidateId: string } };
 
 function notify(body: string) {
-  if (!window || fixtureMode || window.isDestroyed() || window.isFocused() || !Notification.isSupported()) return;
+  if (!window || offscreen || window.isDestroyed() || window.isFocused() || !Notification.isSupported()) return;
   try {
-    const toast = new Notification({ title: 'Orbit', body, silent: true });
+    const toast = new Notification({ title: 'Orbit', body: nativeText(body), silent: true });
     toast.on('click', () => { window?.show(); window?.focus(); });
     toast.show();
   } catch { /* A notification failure must never change a completed reply. */ }
@@ -748,7 +790,7 @@ export async function respond(thread: Thread, connection: Connection, branch?: R
       }
       if (budget.elapsed() || signal.aborted) break;
       const answer: Message = { id: comparison?.candidateId ?? randomUUID(), role: 'assistant',
-        text: '', status: 'streaming', model: connection.model, continuation: pendingNudge && continuations ? continuations : undefined };
+        text: '', status: 'streaming', model: connection.model, provider: connection.name, continuation: pendingNudge && continuations ? continuations : undefined };
       const assistant = retryNode ?? (comparison
         ? addComparison(thread, comparison.originalId, answer)
         : appendTurn(thread, answer, turn === 0 && branch ? branch.parentId : thread.messages.at(-1)?.id ?? null));
@@ -871,6 +913,8 @@ export async function respond(thread: Thread, connection: Connection, branch?: R
         delete thread.resume;
         if (!assistant.text && !result.calls.length) throw new Error('The model returned an empty reply.');
         assistant.status = 'done';
+        // Never retried on its own: the owner decides whether a longer answer is worth another request.
+        if ('cutOff' in result && result.cutOff) assistant.outputLimit = true;
         const references = mentionedPhotos(photoSources, assistant.text);
         if (references) assistant.photoSources = references;
         if (result.tokens != null && result.tokens >= 0) {
@@ -1255,7 +1299,7 @@ async function startBridge() {
     async create(folder) {
       const scope = await Workspace.open(folder.path);
       if (!bridge?.allows(scope.directory)) throw new Error('This folder is not shared with your phone.');
-      const thread: Thread = { id: randomUUID(), title: 'New task', mode: 'plan', updated: Date.now(), messages: [],
+      const thread: Thread = { id: randomUUID(), title: 'New task', mode: 'plan', created: Date.now(), updated: Date.now(), messages: [],
         workspace: scope.directory, workspaceId: scope.id };
       try { thread.instructions = await projectNotes(app.getPath('userData'), scope) || undefined; } catch { /* Optional notes are absent. */ }
       applyTree(thread, fromLinear([]));
@@ -1451,10 +1495,12 @@ function handleIpc() {
   });
   channel('initial', () => {
     const message = historyNotice(openedHistory?.problem, openedHistory?.sessionOnly);
-    return { ...state, quickAskNotice: quickNotice,
+    return { ...state, quickAskNotice: quickNotice, chatDrafts: drafts.chatDrafts,
       whatsNew: { show: whatsNewPending, available: !openedHistory?.sessionOnly }, historyNotice: message
       ? { message, canShowFile: Boolean(openedHistory?.keptCopy) } : undefined };
   });
+  channel('chatDraft', (slot, text) => drafts.setChat(slot, text));
+  channel('quickDraft', text => drafts.setQuick(text), 'quick');
   channel('dismissWhatsNew', async () => {
     if (!whatsNewPending) return;
     await applyWhatsNewDecision(true);
@@ -1468,6 +1514,12 @@ function handleIpc() {
     const registered = fixtureMode || quickHotkey.apply(options);
     state.quickAsk = registered ? options : { ...options, enabled: false };
     quickNotice = registered ? undefined : quickConflict;
+    const snip = snipOptions(state.quickAsk);
+    if (!fixtureMode && !snipHotkey.apply(snip)) {
+      state.quickAsk = { ...state.quickAsk, snip: false };
+      quickNotice = snipConflict(snip.key);
+    }
+    if (!state.quickAsk.snip) { snipping?.abort(); await dropSnip(); }
     if (!state.quickAsk.enabled) {
       if (quickActive) streams.get(quickActive)?.abort();
       quickWindow.close();
@@ -1477,6 +1529,7 @@ function handleIpc() {
   });
   channel('quickInfo', () => ({
     theme: state.theme, accent: state.accent, readingFont: state.readingFont,
+    draft: drafts.quickDraft,
     model: state.connections.find(item => item.id === state.activeConnection)?.model,
   }), 'quick');
   channel('quickResize', height => {
@@ -1484,12 +1537,18 @@ function handleIpc() {
   }, 'quick');
   channel('quickHide', () => quickWindow.hide(), 'quick');
   channel('quickStop', () => { if (quickActive) streams.get(quickActive)?.abort(); }, 'quick');
+  channel('quickDropSnip', () => dropSnip(), 'quick');
   channel('quickSend', async input => {
     if (quickActive) throw new Error('A response is already in progress.');
-    const text = expectText(input, 64_000).trim();
+    const snipId = input && typeof input === 'object' ? (input as { snip?: unknown }).snip : undefined;
+    const text = expectText(input && typeof input === 'object' ? (input as { text?: unknown }).text : input, 64_000).trim();
+    if (snipId !== undefined && (!quickSnip || snipId !== quickSnip.id)) throw new Error('That snip is no longer available. Take it again.');
     const connection = state.connections.find(item => item.id === state.activeConnection);
     if (!connection?.model) throw new Error('Choose a model connection in Settings first.');
-    const thread = quickThread(randomUUID(), randomUUID(), text, connection, state.activePersona, Date.now());
+    const attachments = snipId !== undefined && quickSnip ? [quickSnip] : [];
+    // Once sent, the snip belongs to the chat like any other photo.
+    if (attachments.length) quickSnip = undefined;
+    const thread = quickThread(randomUUID(), randomUUID(), text, connection, state.activePersona, Date.now(), attachments);
     state.threads.unshift(thread);
     quickActive = thread.id;
     quickLast = thread.id;
@@ -1505,25 +1564,28 @@ function handleIpc() {
     const thread = findThread(id);
     quickWindow.hide();
     if (window.isMinimized()) window.restore();
-    if (!fixtureMode) { window.show(); window.focus(); }
+    if (!offscreen) { window.show(); window.focus(); }
     window.webContents.send('orbit:quickChat', thread, true);
   }, 'quick');
   channel('updateReady', () => Boolean(updates?.ready));
   channel('restartToUpdate', async hasDrafts => {
     const owner = window;
     if (!owner?.isFocused() || !updates?.ready || typeof hasDrafts !== 'boolean') throw new Error('No update is ready.');
-    if (hasDrafts) {
+    if (hasDrafts || (storage.draftsReadOnly && (drafts.chatDrafts.length || drafts.quickDraft))) {
       const result = await dialog.showMessageBox(owner, {
-        type: 'question', title: 'Restart Orbit', message: 'Unsent drafts and attachments will be lost.',
-        buttons: ['Cancel', 'Restart to update'], defaultId: 0, cancelId: 0,
+        type: 'question', title: nativeText('Restart Orbit'), message: nativeText('Unsaved text and attachments will be lost.'),
+        buttons: [nativeText('Cancel'), nativeText('Restart to update')], defaultId: 0, cancelId: 0,
       });
       if (result.response !== 1) return;
     }
+    await drafts.flush();
     await persist();
     await updates.restart(() => Boolean(!owner.isFocused() || streams.size || commands.size || sending.size
       || quickActive || retryWaits.size || uploadJobs.size || projectJobs.size || dictationSession !== undefined
       || fleet?.snapshot().tasks.some(task => task.status === 'running' || task.status === 'queued')));
   });
+  // The window sends only the resolved language enum, never any text.
+  channel('interfaceLanguage', value => { setNativeLanguage(value); }, 'either');
   channel('theme', async value => {
     if (typeof value !== 'string' || !Object.hasOwn(themeNames, value)) throw new Error('Unknown theme.');
     state.theme = value as Theme;
@@ -1588,7 +1650,7 @@ function handleIpc() {
       if (previous) await discardTemporary(previous);
     }
     const thread: Thread = {
-      id: randomUUID(), title: mode === 'chat' ? 'New chat' : 'New task', mode, updated: Date.now(),
+      id: randomUUID(), title: mode === 'chat' ? 'New chat' : 'New task', mode, created: Date.now(), updated: Date.now(),
       messages: [], ...(temporary ? { temporary } : {}), ...(projectId ? { projectId } : {}),
     };
     if (mode === 'chat') thread.persona = state.activePersona;
@@ -1661,6 +1723,7 @@ function handleIpc() {
     for (const thread of state.threads) if (thread.projectId === id) delete thread.projectId;
     state.projects = state.projects?.filter(item => item !== project);
     await persist();
+    drafts.discard(draftSlot(undefined, project.id));
     await uploads.removeChat(project.files);
     return state;
   });
@@ -1915,7 +1978,7 @@ function handleIpc() {
   channel('workspace', async id => {
     const thread = findThread(id);
     if (thread.mode !== 'plan' || thread.workspace || thread.messages.length || fixtureMode || !window) throw new Error('Open a new task to choose a different workspace.');
-    const selection = await dialog.showOpenDialog(window, { title: 'Choose an Orbit workspace', properties: ['openDirectory'] });
+    const selection = await dialog.showOpenDialog(window, { title: nativeText('Choose an Orbit workspace'), properties: ['openDirectory'] });
     if (selection.canceled || !selection.filePaths[0]) return thread;
     const scope = await Workspace.open(selection.filePaths[0]);
     thread.workspace = scope.directory;
@@ -1940,7 +2003,7 @@ function handleIpc() {
   channel('reviewPlugin', async () => {
     if (fixtureMode) return pluginFixtures.review;
     if (!window) return undefined;
-    const selected = await dialog.showOpenDialog(window, { title: 'Choose an Orbit plugin folder', properties: ['openDirectory'] });
+    const selected = await dialog.showOpenDialog(window, { title: nativeText('Choose an Orbit plugin folder'), properties: ['openDirectory'] });
     if (selected.canceled || !selected.filePaths[0]) return undefined;
     const review = await reviewPlugin(app.getPath('userData'), selected.filePaths[0]);
     pendingPlugin = { folder: selected.filePaths[0], digest: review.digest };
@@ -2097,6 +2160,11 @@ function handleIpc() {
     session.defaultSession.setSpellCheckerEnabled(value);
     await persist();
   });
+  channel('hideFollowUps', async value => {
+    if (typeof value !== 'boolean') throw new Error('Choose on or off.');
+    state.hideFollowUps = value;
+    await persist();
+  });
   channel('approveReads', async value => {
     if (typeof value !== 'boolean') throw new Error('Choose on or off.');
     state.approveReads = value;
@@ -2168,6 +2236,7 @@ function handleIpc() {
     // Pin cleanup to this save, not to a second deletion that may still be pending.
     const retired = unreferencedUploads(thread, state);
     await persist();
+    drafts.discard(draftSlot(thread.id));
     await uploads.removeChat(retired);
   });
   channel('savePrompt', async input => {
@@ -2217,8 +2286,8 @@ function handleIpc() {
     const owner = window;
     if (!owner || fixtureMode || storage.sessionOnly) throw new Error('Open a window with saved history to import chats.');
     return historyReview.choose(expectText(request, 64), state, async (ids, signal) => {
-      const selected = await dialog.showOpenDialog(owner, { title: 'Choose conversations.json',
-        properties: ['openFile', 'dontAddToRecent'], filters: [{ name: 'Conversation file', extensions: ['json'] }] });
+      const selected = await dialog.showOpenDialog(owner, { title: nativeText('Choose conversations.json'),
+        properties: ['openFile', 'dontAddToRecent'], filters: [{ name: nativeText('Conversation file'), extensions: ['json'] }] });
       if (!selected.canceled && selected.filePaths[0] && !signal.aborted) return historyWorker(selected.filePaths[0], ids, signal);
     });
   });
@@ -2226,8 +2295,8 @@ function handleIpc() {
   channel('confirmHistory', token => historyReview.confirm(expectText(token, 64), state, next => storage.write(next)));
   channel('importBackup', async () => {
     if (!window || fixtureMode) return undefined;
-    const selected = await dialog.showOpenDialog(window, { title: 'Open an Orbit chat backup', properties: ['openFile'],
-      filters: [{ name: 'Orbit chat backup', extensions: ['json'] }] });
+    const selected = await dialog.showOpenDialog(window, { title: nativeText('Open an Orbit chat backup'), properties: ['openFile'],
+      filters: [{ name: nativeText('Orbit chat backup'), extensions: ['json'] }] });
     if (selected.canceled || !selected.filePaths[0]) return undefined;
     const source = selected.filePaths[0];
     if (isSecret(basename(source))) throw new Error('Orbit skips secret files.');
@@ -2242,8 +2311,8 @@ function handleIpc() {
   });
   channel('importSession', async () => {
     if (!window || fixtureMode) return undefined;
-    const selected = await dialog.showOpenDialog(window, { title: 'Open a Claude Code or Codex session', properties: ['openFile'],
-      filters: [{ name: 'Agent session', extensions: ['jsonl'] }] });
+    const selected = await dialog.showOpenDialog(window, { title: nativeText('Open a Claude Code or Codex session'), properties: ['openFile'],
+      filters: [{ name: nativeText('Agent session'), extensions: ['jsonl'] }] });
     if (selected.canceled || !selected.filePaths[0]) return undefined;
     const source = selected.filePaths[0];
     if (isSecret(basename(source))) throw new Error('Orbit skips secret files.');
@@ -2275,7 +2344,7 @@ function handleIpc() {
   channel('phoneAddFolder', async () => {
     const shared = requireBridge();
     if (!window) throw new Error('Open Orbit first.');
-    const selection = await dialog.showOpenDialog(window, { title: 'Choose a folder your phone can work in', properties: ['openDirectory'] });
+    const selection = await dialog.showOpenDialog(window, { title: nativeText('Choose a folder your phone can work in'), properties: ['openDirectory'] });
     if (selection.canceled || !selection.filePaths[0]) return phoneStatus();
     const scope = await Workspace.open(selection.filePaths[0]);
     await shared.addFolder(scope.directory, basename(scope.directory), scope.id);
@@ -2300,6 +2369,11 @@ function handleIpc() {
     return requireFleet().goalReview.check(plan, model);
   });
   channel('fleetForgetGoal', () => requireFleet().goalReview.cancel());
+  channel('fleetDraftGoal', (goal, folder, model) => requireFleet().draftGoal(goal, folder, model));
+  channel('fleetCombineGoal', id => {
+    if (!window?.isFocused()) throw new Error('Combine this plan on the PC.');
+    return requireFleet().combineGoal(id);
+  });
   channel('fleetStartGoal', id => requireFleet().startGoal(id, () => Boolean(window?.isFocused())));
   channel('fleetStopGoal', id => requireFleet().stopGoal(id));
   channel('fleetGoalEdit', id => {
@@ -2308,7 +2382,7 @@ function handleIpc() {
   });
   channel('fleetPickWorkspace', async purpose => {
     const owner = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
-    const picked = { title: 'Choose a folder for this task', properties: ['openDirectory' as const] };
+    const picked = { title: nativeText('Choose a folder for this task'), properties: ['openDirectory' as const] };
     const selection = owner ? await dialog.showOpenDialog(owner, picked) : await dialog.showOpenDialog(picked);
     const chosen = selection.canceled || !selection.filePaths[0] ? undefined : selection.filePaths[0];
     if (purpose === 'plan' && chosen) requireFleet().goalReview.picked(chosen);
@@ -2364,13 +2438,30 @@ function handleIpc() {
     if (format !== 'code' && format !== 'markdown') throw new Error('Unknown export format.');
     if (!window || fixtureMode) return undefined;
     const result = await dialog.showSaveDialog(window, {
-      title: 'Choose an export destination', defaultPath: format === 'code' ? 'orbit-code.txt' : 'orbit-conversation.md',
+      title: nativeText('Choose an export destination'), defaultPath: format === 'code' ? 'orbit-code.txt' : 'orbit-conversation.md',
     });
     if (result.canceled || !result.filePath) return undefined;
     const id = randomUUID();
     saveProposals.clear();
     saveProposals.set(id, { path: result.filePath, text });
     return { id, path: result.filePath };
+  });
+  channel('proposeScreenshotSave', async (threadId, answerId) => {
+    const thread = findThread(threadId);
+    if (thread.temporary) throw new Error('This temporary chat will not be saved.');
+    const index = thread.messages.findIndex(item => item.id === expectText(answerId, 128));
+    const result = index > 0 ? screenshotResult(thread.id, thread.messages[index - 1], thread.messages[index]) : undefined;
+    if (!result) throw new Error('This reply has no table Orbit can save.');
+    if (!window || fixtureMode) return undefined;
+    const file = screenshotFile(result);
+    const csv = result.kind === 'receipts';
+    const choice = await dialog.showSaveDialog(window, { title: nativeText('Choose an export destination'), defaultPath: file.name,
+      filters: [csv ? { name: 'CSV', extensions: ['csv'] } : { name: nativeText('Text'), extensions: ['txt'] }] });
+    if (choice.canceled || !choice.filePath) return undefined;
+    const id = randomUUID();
+    saveProposals.clear();
+    saveProposals.set(id, { path: choice.filePath, text: file.text });
+    return { id, path: choice.filePath };
   });
   channel('decideSave', async (value, approved) => {
     const id = expectText(value, 128);
@@ -2394,7 +2485,7 @@ function handleIpc() {
     if (thread.temporary) throw new Error('This temporary chat will not be saved.');
     if (!window || fixtureMode) return undefined;
     const result = await dialog.showSaveDialog(window, {
-      title: 'Choose an export destination',
+      title: nativeText('Choose an export destination'),
       defaultPath: format === 'json' ? chatFileName(thread.title).replace(/\\.md$/, '.json') : chatFileName(thread.title),
       filters: format === 'json' ? [{ name: 'JSON', extensions: ['json'] }] : [{ name: 'Markdown', extensions: ['md'] }],
     });
@@ -2427,7 +2518,7 @@ function handleIpc() {
     const { file, data } = await uploads.image(expectText(id, 32));
     const extension = file.mime === 'image/png' ? '.png' : '.jpg';
     const name = file.name.replace(/\.[^.]+$/, '') + extension;
-    const result = await dialog.showSaveDialog(window, { title: 'Choose an export destination', defaultPath: name });
+    const result = await dialog.showSaveDialog(window, { title: nativeText('Choose an export destination'), defaultPath: name });
     if (result.canceled || !result.filePath) return undefined;
     const proposal = randomUUID();
     saveProposals.clear();
@@ -2457,10 +2548,9 @@ async function describeWindow(thread: Thread, message: Message, connection: Conn
     const answer = await drive.answer(connection, (id, binding) => storage.key(id, binding), controller.signal, {
       async consent(recipient) {
         const choice = await dialog.showMessageBox(owner, {
-          type: 'question', title: 'Ask about this window', message: 'Share the window behind Orbit once?',
-          detail: 'This sends a masked screenshot and short control labels to ' + recipient +
-            '. No typing or clicking. Only the question and answer are saved in this chat.',
-          buttons: ['Cancel', 'Share once'], defaultId: 0, cancelId: 0,
+          type: 'question', title: nativeText('Ask about this window'), message: nativeText('Share the window behind Orbit once?'),
+          detail: nativeText('This sends a masked screenshot and short control labels to {0}. No typing or clicking. Only the question and answer are saved in this chat.', recipient),
+          buttons: [nativeText('Cancel'), nativeText('Share once')], defaultId: 0, cancelId: 0,
         });
         return choice.response === 1;
       },
@@ -2493,7 +2583,7 @@ async function searchOnce(thread: Thread, text: string, connection: Connection) 
     signal.throwIfAborted();
     if (!thread.messages.length) thread.title = text.split(/\r?\n/)[0].slice(0, 54);
     appendTurn(thread, { id: randomUUID(), role: 'user', text, status: 'done', displayOnly: true });
-    appendTurn(thread, { id: messageId, role: 'assistant', model: connection.model, ...answer, status: 'done', displayOnly: true });
+    appendTurn(thread, { id: messageId, role: 'assistant', model: connection.model, provider: connection.name, ...answer, status: 'done', displayOnly: true });
     thread.updated = Date.now();
     thread.connectionId = connection.id;
     await persist();
@@ -2531,6 +2621,7 @@ async function sendPhotos(thread: Thread, question: string, connection: Connecti
       if (!answer || thread.messages.at(-1) !== answer) throw new Error('The photo thread changed.');
       (answer.relay ??= []).push(receipt);
       answer.model = receipt.model;
+      answer.provider = receipt.to;
       await persist();
     }) : undefined;
     const result = await approved.run({ key, reader: uploads, signal: budget.signal, transfer, checkpoint: async progress => {
@@ -2544,7 +2635,7 @@ async function sendPhotos(thread: Thread, question: string, connection: Connecti
         delete thread.resume;
         appendTurn(thread, { id: turn, role: 'user', text: question, status: 'done', displayOnly: true, photoBatch: true,
           firstPhoto: 1, attachments: files, uploadReceipt: approved.receipt });
-        answer = appendTurn(thread, { id: messageId, role: 'assistant', model: connection.model, status: 'done',
+        answer = appendTurn(thread, { id: messageId, role: 'assistant', model: connection.model, provider: connection.name, status: 'done',
           displayOnly: true, photoBatch: true, text: '' });
       }
       thread.updated = Date.now();
@@ -2710,7 +2801,7 @@ function makeWindow() {
       preload: join(__dirname, '..', 'preload', 'index.cjs'),
       sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true,
       spellcheck: true, navigateOnDragDrop: false, devTools: !app.isPackaged,
-      offscreen: fixtureMode, backgroundThrottling: !fixtureMode,
+      offscreen, backgroundThrottling: !offscreen,
     },
   }, () => state.theme);
   if (!fixtureMode) {
@@ -2723,9 +2814,9 @@ function makeWindow() {
     const word = params.misspelledWord;
     Menu.buildFromTemplate([
       ...params.dictionarySuggestions.slice(0, 6).map(suggestion => ({ label: suggestion, click: () => result.webContents.replaceMisspelling(suggestion) })),
-      ...(params.dictionarySuggestions.length ? [] : [{ label: 'No suggestions', enabled: false }]),
+      ...(params.dictionarySuggestions.length ? [] : [{ label: nativeText('No suggestions'), enabled: false }]),
       { type: 'separator' as const },
-      { label: 'Add to dictionary', click: () => { result.webContents.session.addWordToSpellCheckerDictionary(word); } },
+      { label: nativeText('Add to dictionary'), click: () => { result.webContents.session.addWordToSpellCheckerDictionary(word); } },
     ]).popup({ window: result });
   });
   result.webContents.on('render-process-gone', (_event, details) => {
@@ -2765,7 +2856,7 @@ function makeWindow() {
   result.webContents.on('will-redirect', event => event.preventDefault());
   result.webContents.on('will-attach-webview', event => event.preventDefault());
   if (!fixtureMode) {
-    result.once('ready-to-show', () => result.show());
+    if (!hiddenRun) result.once('ready-to-show', () => result.show());
     result.on('resize', () => {
       clearTimeout(saveWindow);
       saveWindow = setTimeout(() => {
@@ -2892,6 +2983,42 @@ async function captureQuick(destination: string) {
     } finally { quickWindow.close(); window.destroy(); window = undefined; }
   }
   process.stdout.write('Quick ask streamed, saved and opened a tool-free reply in all requested views.\n');
+}
+
+/** Snip to ask as it opens after a region is picked: the snip, a typed question, nothing sent. Night theme only. */
+async function captureSnip(destination: string) {
+  const files = await attachmentFixtures(uploads);
+  state = fixtureData('dark', 'empty');
+  nativeTheme.themeSource = 'dark';
+  window = makeWindow();
+  try {
+    await window.loadURL(origin + '/?fixture=empty');
+    const panel = await quickWindow.show(origin, true);
+    if (!panel) throw new Error('Quick ask did not open.');
+    const contents = panel.webContents;
+    const waitFor = async (expression: string) => {
+      for (let attempt = 0; attempt < 180; attempt++) {
+        if (await contents.executeJavaScript(expression)) return;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      throw new Error('Snip to ask did not reach the expected state.');
+    };
+    quickSnip = await uploads.add('Snip from Photos.png', Buffer.from(files.pngBytes, 'base64'), true, false, false);
+    await waitFor("!!document.querySelector('textarea')");
+    quickWindow.emit('quickSnip', quickSnip);
+    await waitFor("!!document.querySelector('.quick-snip img')?.naturalWidth");
+    await contents.executeJavaScript("document.querySelector('textarea').focus()");
+    await contents.insertText('Where could this be, and what time of day is it?');
+    await waitFor("!!document.querySelector('.send-button:not(:disabled)')");
+    await settleFixture(contents);
+    const [width, height] = panel.getContentSize();
+    await writeFile(join(destination, 'quick-snip-night.png'), await captureFixture(panel, width, height));
+    process.stdout.write('quick-snip-night.png\n');
+  } finally {
+    await dropSnip();
+    quickWindow.close(); window.destroy(); window = undefined;
+    await uploads.removeChat([files.image, files.pdf]);
+  }
 }
 
 async function screenshots() {
@@ -3103,6 +3230,7 @@ async function screenshots() {
   await mkdir(destination, { recursive: true });
   const selection = process.argv.find(arg => arg.startsWith('--orbit-capture='))?.slice('--orbit-capture='.length);
   if (selection === 'quick-ask') { await captureQuick(destination); app.quit(); return; }
+  if (selection === 'quick-snip') { await captureSnip(destination); app.quit(); return; }
   const available = [...captureScreens, 'chat-zoom150', ...reviewScreens] as const;
   const screens: readonly FixtureScreen[] = selection === 'extended' ? reviewScreens :
     selection ? available.filter(screen => selection.split(',').includes(screen)) :
@@ -3165,6 +3293,11 @@ async function settleFixture(contents: BrowserWindow['webContents']) {
 
 async function captureFixture(browser: BrowserWindow, width = 1280, height = 800) {
   const contents = browser.webContents;
+  // Captures are published. Refuse one that shows this PC's home folder, which names the account.
+  const page = String(await contents.executeJavaScript('document.documentElement.outerHTML')).toLowerCase();
+  if ([homedir(), homedir().replaceAll('\\', '/')].some(value => value.length > 3 && page.includes(value.toLowerCase()))) {
+    throw new Error('The fixture shows this PC\'s account, so it was not captured.');
+  }
   const png = captureScale === 2
     ? await captureHiDpiFixture(contents, width, height)
     : (await new Promise<import('electron').NativeImage>((accept, reject) => {
@@ -3234,6 +3367,11 @@ async function ready() {
   }, uploadTemp);
   openedHistory = !fixtureMode || historyFixture || upgradeFixture ? await storage.loadProfile() : undefined;
   state = openedHistory?.data ?? defaultData();
+  drafts = new ComposerDrafts(state, snapshot => fixtureMode ? Promise.resolve() : storage.writeDrafts(snapshot), error => {
+    diagnostics?.record('save-failed');
+    if (window && !closingUploads && error instanceof SaveError) offerReload(window, error.message, undefined, 'OK');
+  });
+  if (!fixtureMode) drafts.restore(await storage.readDrafts());
   session.defaultSession.setSpellCheckerEnabled(Boolean(state.spellcheck));
   await applyWhatsNewDecision().catch(() => undefined);
   for (const thread of state.threads) uploads.register(allTurns(thread).flatMap(message => message.attachments ?? []));
@@ -3284,7 +3422,16 @@ async function ready() {
       quickNotice = quickConflict;
       await persist().catch(() => undefined);
     }
+    const snip = snipOptions(state.quickAsk ?? quickDefault);
+    if (!snipHotkey.apply(snip)) {
+      state.quickAsk = { ...(state.quickAsk ?? quickDefault), snip: false };
+      quickNotice = snipConflict(snip.key);
+      await persist().catch(() => undefined);
+    }
     await window.loadURL(origin + '/');
+    if (storage.draftsReadOnly && !storage.sessionOnly) {
+      offerReload(window, 'Orbit couldn’t open saved drafts. Copy any new drafts before closing Orbit, then try again.', undefined, 'OK');
+    }
     if (state.zoom && zoomLevels.includes(state.zoom)) window.webContents.setZoomFactor(state.zoom);
     void recoverChats().catch(() => undefined);
     if (!isolatedProfile && await installedBuild(app.isPackaged, process.platform, process.execPath, process.env.LOCALAPPDATA)) {
@@ -3303,8 +3450,8 @@ function offerReload(target: BrowserWindow, message: string, reload: string | un
   const now = Date.now();
   if (now - (shownProblems.get(message) ?? 0) < 60_000) return;
   shownProblems.set(message, now);
-  const buttons = reload ? [reload, dismiss] : [dismiss];
-  void dialog.showMessageBox(target, { type: 'warning', title: 'Orbit', message, buttons, defaultId: dismiss === 'Wait' ? 1 : 0,
+  const buttons = (reload ? [reload, dismiss] : [dismiss]).map(label => nativeText(label));
+  void dialog.showMessageBox(target, { type: 'warning', title: 'Orbit', message: nativeText(message), buttons, defaultId: dismiss === 'Wait' ? 1 : 0,
     cancelId: buttons.length - 1, noLink: true })
     .then(({ response }) => {
       if (target.isDestroyed()) return;
@@ -3360,7 +3507,13 @@ if (headless) {
   app.on('child-process-gone', () => diagnostics?.record('child-process-exited'));
   app.on('second-instance', () => { if (window?.isMinimized()) window.restore(); window?.focus(); });
   app.on('window-all-closed', () => { if (!fixtureMode) app.quit(); });
+  let readyToQuit = false;
   app.on('before-quit', event => {
+    // The main window's closed event and window-all-closed can both request
+    // quit. Only the quit after the last atomic writes may pass through.
+    if (readyToQuit) return;
+    if (closingUploads) { event.preventDefault(); return; }
+    closingUploads = true;
     disableDrive();
     closeAllPages();
     dictation.close();
@@ -3374,13 +3527,13 @@ if (headless) {
     driveLauncher.close();
     quickWindow.close();
     companion.close();
-    if (!uploads || closingUploads) return;
+    // Startup never reached storage, so there is nothing to flush. A cancelled quit must not block the next one.
+    if (!uploads) { readyToQuit = true; return; }
     event.preventDefault();
-    closingUploads = true;
     canvasPreviews.clear();
     for (const stream of streams.values()) stream.abort(closingReply);
-    void Promise.allSettled([openedHistory && persist(), ...uploadJobs, temporaryClosing, fleet?.dispose() ?? Promise.resolve()]).then(() => uploads.close())
-      .catch(() => undefined).finally(() => app.quit());
+    void Promise.allSettled([drafts?.flush(), openedHistory && persist(), ...uploadJobs, temporaryClosing, fleet?.dispose() ?? Promise.resolve()]).then(() => uploads.close())
+      .catch(() => undefined).finally(() => { readyToQuit = true; app.quit(); });
   });
   void app.whenReady().then(ready).catch(error => {
     if (fixtureMode && error instanceof Error) process.stderr.write('Fixture check: ' + error.message + '\n');

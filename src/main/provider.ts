@@ -56,6 +56,10 @@ export function providerError(name: string, status?: number, detail = ''): strin
       && /not support|only supports text|not capable|unavailable|does not accept|cannot (?:read|process)/i.test(detail)) {
     return "This model can't read images. Pick a vision model, or remove the image.";
   }
+  // Some providers, such as Gemini, refuse an expired or invalid key with 400 rather than 401.
+  if (/\bAPI[ _-]?key\b[^.\n]{0,40}\b(?:expired|not valid|invalid|revoked)\b|\b(?:invalid|expired)[ _-]api[ _-]key\b|API_KEY_INVALID/i.test(detail)) {
+    return statusMessage(401, name);
+  }
   if (/no models? (?:is |are )?loaded|no loaded models?|load (?:a|the) model|model_not_loaded/i.test(detail)) {
     return `${name} is running, but no model is loaded. Load one, then try again.`;
   }
@@ -211,6 +215,8 @@ export async function consumeStream(body: ReadableStream<Uint8Array>, onDelta: (
   let thinking = '';
   let finished = false;
   let terminalPacket = false;
+  // The provider stopped at its output token limit: a real ending, but not a finished answer.
+  let cutOff = false;
   const sources = new Map<string, string>();
   const cite = (annotations: unknown) => {
     if (!Array.isArray(annotations)) return;
@@ -257,6 +263,7 @@ export async function consumeStream(body: ReadableStream<Uint8Array>, onDelta: (
     }
     if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
       if (requireEnd === 'stop' && (choice.finish_reason !== 'stop' || terminalPacket)) throw new Error('Incomplete photo reply.');
+      cutOff = choice.finish_reason === 'length';
       terminalPacket = true;
     }
     const delta = choice?.delta;
@@ -306,13 +313,14 @@ export async function consumeStream(body: ReadableStream<Uint8Array>, onDelta: (
     content += list;
     onDelta(list);
   }
-  return { content, ...(thinking ? { thinking } : {}), calls: [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call), tokens: meter.snapshot().total };
+  return { content, ...(thinking ? { thinking } : {}), calls: [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call), tokens: meter.snapshot().total,
+    ...(cutOff ? { cutOff: true as const } : {}) };
 }
 
 /** Reads a searched reply from Anthropic's or Gemini's own API, with the cited pages listed after it. */
 export async function consumeNativeStream(kind: NativeKind, body: ReadableStream<Uint8Array>, onDelta: (text: string) => void,
   onThinking: (text: string) => void = () => {}, report?: ReportSources, meter = new UsageMeter(kind), signal?: AbortSignal) {
-  let content = '', thinking = '', ended = false;
+  let content = '', thinking = '', ended = false, cutOff = false;
   const sources = new Map<string, string>(), found = new Map<string, string>();
   const add = (into: Map<string, string>) => (url: unknown, title: unknown) => addSource(into, url, title);
   const sink = {
@@ -321,6 +329,7 @@ export async function consumeNativeStream(kind: NativeKind, body: ReadableStream
     source: add(sources),
     usage: (value: unknown) => meter.read(value),
     end: () => { ended = true; },
+    limit: () => { cutOff = true; },
   };
   function check() { if (content.length + thinking.length > 1_000_000) throw new Error('The streamed reply exceeded the size limit.'); }
   await readEvents(body, data => {
@@ -337,7 +346,7 @@ export async function consumeNativeStream(kind: NativeKind, body: ReadableStream
     content += listed;
     onDelta(listed);
   }
-  return { content, ...(thinking ? { thinking } : {}), calls: [] as ToolCall[], tokens: meter.snapshot().total };
+  return { content, ...(thinking ? { thinking } : {}), calls: [] as ToolCall[], tokens: meter.snapshot().total, ...(cutOff ? { cutOff: true as const } : {}) };
 }
 
 /** The web pages a searched reply cited, as a Markdown list after the reply. */
@@ -440,6 +449,9 @@ export async function streamChat(connection: Connection, key: string | undefined
         fetch, connection, nativeSearchHeaders(native, key))
       : await request(connection, 'chat/completions', key, signal, {
         model: connection.model, stream: true, ...reasoning(connection), ...search,
+        // A reasoning-enabled tool follow-up needs the private original reasoning. Orbit does not replay it.
+        ...(connection.kind === 'deepseek' && (tools?.length || visible.some(m => m.role === 'tool' || m.toolCalls?.length))
+          ? { thinking: { type: 'disabled' } } : {}),
         ...(cache === 'gateway' ? { cache_control: { type: 'ephemeral' } } : {}),
         ...(relay && wait?.noteLimit ? { max_tokens: wait.noteLimit } : {}),
         // Fleet can reach the same LM Studio endpoint through a custom connection.

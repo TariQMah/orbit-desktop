@@ -106,6 +106,34 @@ it('retries a busy history replacement without losing the old snapshot or reorde
   expect(await readdir(directory)).toEqual([oldName]);
 });
 
+it('keeps a locked draft file intact without disabling chat saves', async () => {
+  const directory = await profile();
+  const original = JSON.stringify({ chats: [['new-chat', 'Continue here']] });
+  await new Storage(directory).writeDrafts(original);
+  const read = vi.fn().mockRejectedValue({ code: 'EBUSY' });
+  const storage = new Storage(directory, { read, pause: async () => undefined, writeExclusive: vi.fn(), rename });
+  expect(await storage.readDrafts()).toBeUndefined();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(storage.draftsReadOnly).toBe(true);
+  await storage.writeDrafts('{}');
+  await storage.write({ ...defaultData(), threads: [{ id: 'chat', mode: 'chat', title: 'Saved', updated: 1, messages: [] }] });
+  const next = new Storage(directory);
+  expect(await next.readDrafts()).toEqual(JSON.parse(original));
+  expect((await next.load()).threads[0]?.title).toBe('Saved');
+});
+
+it('preserves a malformed draft snapshot before a new atomic save', async () => {
+  const directory = await profile();
+  const storage = new Storage(directory);
+  await storage.writeDrafts('{"chats":');
+  expect(await storage.readDrafts()).toBeUndefined();
+  const copy = (await readdir(directory)).find(file => file.startsWith('orbit-drafts-v1.unreadable-'));
+  expect(copy).toBeTruthy();
+  await storage.writeDrafts('{"quick":"new"}');
+  expect(await readFile(join(directory, copy!), 'utf8')).toBe('{"chats":');
+  expect(await new Storage(directory).readDrafts()).toEqual({ quick: 'new' });
+});
+
 it.each([['EACCES', 4], ['ENOSPC', 0]] as const)('bounds retries and cleans up after %s', async (code, waits) => {
   const directory = await profile();
   const path = join(directory, oldName);
@@ -120,23 +148,32 @@ it.each([['EACCES', 4], ['ENOSPC', 0]] as const)('bounds retries and cleans up a
   expect(await readdir(directory)).toEqual([oldName]);
 });
 
-it('renames the original after a copy failure', async () => {
+it('keeps readable chats discoverable after a low-space recovery and a restart', async () => {
   const directory = await profile();
   const path = join(directory, oldName);
-  const bytes = Buffer.from('not json {');
+  const bytes = await readFile(oldFile);
   await writeFile(path, bytes);
   const storage = new Storage(directory, {
     read: readFile, pause: async () => undefined,
     async writeExclusive(file, data) {
-      if (data.length) throw Object.assign(new Error('Fixture copy failure'), { code: 'EIO' });
+      if (data.length) throw Object.assign(new Error('Fixture full disk'), { code: 'ENOSPC' });
       await writeFile(file, data, { flag: 'wx' });
     },
     rename,
   });
-  const result = await storage.loadProfile();
-  expect(result.keptCopy).toBeTruthy();
-  expect(await readFile(result.keptCopy!)).toEqual(bytes);
-  expect(await readdir(directory)).not.toContain(oldName);
+  const names = ['First recovered chat', 'Second recovered chat'];
+  expect((await storage.loadProfile()).data.threads.map(t => t.title)).toEqual(names);
+  // Close without taking any action. After space is freed, a new process must find both chats.
+  const opened = await new Storage(directory).loadProfile();
+  expect(opened.data.threads.map(t => t.title)).toEqual(names);
+  expect(await readFile(path)).toEqual(bytes);
+  expect(opened.keptCopy).toBeTruthy();
+  expect(await readFile(opened.keptCopy!)).toEqual(bytes);
+  expect(storage.sessionOnly).toBe(true);
+  await storage.write(defaultData());
+  await storage.writeDrafts('{"quick":"session only"}');
+  expect(await storage.readDrafts()).toBeUndefined();
+  expect(await readFile(path)).toEqual(bytes);
 });
 
 it('recovers after two transient locks without a notice or a backup', async () => {

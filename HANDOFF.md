@@ -9,6 +9,13 @@ paths, task names, dependencies and limits. **Preview plan** groups independent 
 and totals their budgets. **Copy plan** omits the selected folder. Closing Fleet clears
 the draft. Drafting does not read the project, call a model or start a task.
 
+**Draft with a local model** asks a model loaded in LM Studio on this PC to write the tasks.
+It sends the goal and the committed folder names, three levels deep, with no hidden or build
+folders and no file names or contents. The reply must be strict JSON with 2 to 6 tasks, folders
+from that list and dependencies on earlier tasks only. Anything else is refused, not repaired.
+The draft lands in the same editor, so the owner still edits, previews, checks and starts it.
+`test/fleet-goal-planner.test.ts` covers this.
+
 **List local models** uses LM Studio on loopback. **Check project** binds a two-minute,
 single-use review to the chosen Git root, commit, folder scopes, available slots and
 loaded model. Only **Start plan** runs tasks. Use trusted local projects with ordinary
@@ -31,6 +38,17 @@ before and after in that copy, not a live comparison or a way to apply it.
 For large edits or interrupted work, inspect the copies directly. Removing a task,
 starting another plan or quitting clears the corresponding session previews.
 Reports never start work, merge a file or grant the phone new access.
+
+**Combine into a goal branch** appears under the results once a plan stops. It reads each
+finished copy's changes from Git status and refuses changes outside the task's folder, links,
+non-regular files and files over 4 MB. A task that didn't finish is left out, and so is any task
+that waits for one that was left out. A task that touches a file an earlier task changed is
+flagged as a conflict and left out whole. Passing tasks are committed in plan order onto a new
+`orbit/goal-<id>` branch from the plan's commit. Only Git plumbing runs, with a private index
+file: no checkout, hook, merge driver or push. The owner's branch, index and files don't change.
+Commits use the project's local Git name and email, or "Orbit Fleet" when it has none.
+A branch with the same name stops the step. Copy roots are kept for the session only, so an
+interrupted plan can't be combined. `test/fleet-goal-merge.test.ts` uses real worktrees.
 
 ### A provider that stops responding
 
@@ -103,8 +121,17 @@ foreground app against Orbit’s exclusions and the owner’s lists, then waits 
 the person to drag a rectangle or mark two corners with Space and the arrow keys.
 It uses physical pixels inside one client area on the display under the pointer.
 Escape, focus loss, a display change, an overlapping window or a detected protected
-field cancels the selection. This helper alone does not register a shortcut or
+field cancels the selection. The helper itself does not register a shortcut or
 contact a model. The Windows fixture tests synthetic geometry and pixels only.
+
+**Snip to ask** (Settings > General) uses this picker. It's off by default and only works while
+Quick ask is on. The snip shortcut (Alt+Shift+S, Ctrl+Alt+S or Ctrl+Shift+Alt+S) hides Quick
+ask and runs the picker. A snip is saved as an image attachment and opens in Quick ask with a
+thumbnail and Remove. It's sent only with the next question, as a normal photo in the new chat.
+Remove, a new snip or turning the setting off deletes an unsent snip. A taken shortcut turns only
+Snip to ask off and says so. If the picker fails, Quick ask shows why. The Drive for Windows app
+lists apply. Unit tests cover the options and the attachment. Never press the shortcut on
+someone else's PC. Check it on a test machine with a non-sensitive window.
 
 On a real PC, use a non-sensitive test drawing. Check both drag directions and an
 Escape cancellation, display scaling at 125%, 150% and 200%, a left-hand monitor,
@@ -190,6 +217,13 @@ stopping a later run after ten confirmed notes, and reopening with no replay. At
 contrast, the latest answer or stop receipt starts in view when following. The fake transport runs
 inside the test driver only. No live account is required.
 
+### Screenshot results
+
+`src/screenshot-results.ts` defines the receipt, chat timeline and note formats. Only a completed
+reply bound to its own approved, numbered photo set qualifies. A malformed row leaves the whole
+answer unstructured. The formatter produces inert text or quoted UTF-8 CSV, not a send or file write.
+Run `npm test -- test/screenshot-results.test.ts` for direct and 200-photo fixtures.
+
 ### README fare demo
 
 The [ten-second walkthrough](docs/brand/photo-fares.gif) uses 200 fictional train fares.
@@ -202,8 +236,8 @@ The waits are shortened. Keep the [still image](docs/brand/photo-fares.png) for 
 
 GitHub Pages source: `main` → `/docs`. Choose **Deploy from a branch** in Pages settings.
 Set the repository About website to the verified public site once enabled. The static page
-uses relative assets, existing demo captures and a silent 10-second MP4 made from the README
-GIF. Keep its still alternative and manual controls. Keep `docs/site/fonts` identical to
+uses relative assets and real app captures only: no video, glow or gradients, and one peach
+button (the download). The README keeps the fare GIF. Keep `docs/site/fonts` identical to
 `public/fonts` including licenses. Run `npm test -- test/desktop-pages.test.ts`.
 When a stable build is published, switch the primary download to the release.
 See [contributor checks](CONTRIBUTING.md) and the [FAQ](docs/FAQ.md).

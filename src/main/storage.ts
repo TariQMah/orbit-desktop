@@ -47,6 +47,7 @@ export class SaveError extends Error {
 }
 
 const historyName = 'orbit-v1.json';
+const draftsName = 'orbit-drafts-v1.json';
 const credentialPrefix = 'orbit-credential-v1:';
 
 function credentialName(id: string) {
@@ -62,10 +63,12 @@ export class Storage {
   readonly #dir: string;
   #queue: Promise<unknown> = Promise.resolve();
   #sessionOnly = false;
+  #draftsReadOnly = false;
 
-  constructor(directory: string, private readonly files: HistoryFiles = historyFiles) { this.#dir = directory; }
+  constructor(directory: string, private readonly files: HistoryFiles = historyFiles, private readonly platform: string = process.platform) { this.#dir = directory; }
 
   get sessionOnly() { return this.#sessionOnly; }
+  get draftsReadOnly() { return this.#sessionOnly || this.#draftsReadOnly; }
 
   private inMemory(data: AppData = defaultData(), hadSavedData = false): HistoryStartup {
     this.#sessionOnly = true;
@@ -74,24 +77,30 @@ export class Storage {
 
   async load(): Promise<AppData> { return (await this.loadProfile()).data; }
 
-  async loadProfile(): Promise<HistoryStartup> {
-    if (this.#sessionOnly) return this.inMemory();
-    const path = join(this.#dir, historyName);
-    let bytes: Buffer | undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try { bytes = await this.files.read(path); break; }
+  async #readSaved(name: string) {
+    const path = join(this.#dir, name);
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.files.read(path); }
       catch (error) {
-        if (!attempt && errorCode(error) === 'ENOENT') return { data: defaultData(), hadSavedData: false, sessionOnly: false };
-        if (attempt < 2) await this.files.pause(150);
+        if (!attempt && errorCode(error) === 'ENOENT') return;
+        if (attempt >= 2) throw error;
+        await this.files.pause(150);
       }
     }
-    if (!bytes) return this.inMemory();
+  }
+
+  async loadProfile(): Promise<HistoryStartup> {
+    if (this.#sessionOnly) return this.inMemory();
+    let bytes: Buffer | undefined;
+    try { bytes = await this.#readSaved(historyName); }
+    catch { return this.inMemory(); }
+    if (!bytes) return { data: defaultData(), hadSavedData: false, sessionOnly: false };
     let raw = '';
     try { raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
     catch { /* Invalid text takes the same path as invalid JSON. Keep the original bytes. */ }
     const decoded = decodeHistory(raw);
     if (!decoded.problem) return { ...decoded, sessionOnly: false };
-    const keptCopy = await this.keepProfile(path, bytes);
+    const keptCopy = await this.keepProfile(bytes);
     if (!keptCopy) return this.inMemory(decoded.data, decoded.hadSavedData);
     return { ...decoded, sessionOnly: false, keptCopy };
   }
@@ -113,24 +122,17 @@ export class Storage {
     return (await this.readOnlyProfile())?.browsePages === true;
   }
 
-  private async keepProfile(source: string, bytes: Buffer): Promise<string | undefined> {
+  private async keepProfile(bytes: Buffer, stem = 'orbit-v1'): Promise<string | undefined> {
     const epoch = Date.now();
     for (let index = 0; index < 128; index++) {
-      const destination = join(this.#dir, 'orbit-v1.unreadable-' + (epoch + index) + '.json');
+      const destination = join(this.#dir, stem + '.unreadable-' + (epoch + index) + '.json');
       try {
         await this.files.writeExclusive(destination, bytes);
         return destination;
       } catch (error) {
         if (errorCode(error) === 'EEXIST') continue;
-      }
-      // Reserve the destination first so Windows rename cannot replace someone else's kept copy.
-      try { await this.files.writeExclusive(destination, Buffer.alloc(0)); }
-      catch (error) { if (errorCode(error) === 'EEXIST') continue; else return undefined; }
-      try {
-        await this.files.rename(source, destination);
-        return destination;
-      } catch {
-        await rm(destination, { force: true }).catch(() => undefined);
+        // Keep the only copy where a new process will look for it after space is freed.
+        // The caller can still show readable chats without saving this session.
         return undefined;
       }
     }
@@ -139,8 +141,28 @@ export class Storage {
   write(data: AppData): Promise<void> {
     if (this.#sessionOnly) return Promise.resolve();
     const snapshot = JSON.stringify({ ...data, threads: data.threads.filter(thread => !thread.temporary) });
+    return this.#enqueue(historyName, snapshot);
+  }
+
+  async readDrafts(): Promise<unknown> {
+    try {
+      const bytes = await this.#readSaved(draftsName);
+      if (!bytes) return;
+      try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+      catch {
+        if (await this.keepProfile(bytes, 'orbit-drafts-v1')) return;
+      }
+    } catch { /* A locked file may still contain other chats' drafts. */ }
+    this.#draftsReadOnly = true;
+  }
+
+  writeDrafts(snapshot: string) {
+    return this.draftsReadOnly ? Promise.resolve() : this.#enqueue(draftsName, snapshot);
+  }
+
+  #enqueue(name: string, snapshot: string): Promise<void> {
     // The app keeps the data in memory, so a failed save is retried with the next change.
-    const pending = this.#queue.then(() => this.#atomic(historyName, snapshot))
+    const pending = this.#queue.then(() => this.#atomic(name, snapshot))
       .catch((error: unknown) => { throw new SaveError(error); });
     this.#queue = pending.catch(() => undefined);
     return pending;
@@ -148,7 +170,9 @@ export class Storage {
 
   async storeKey(id: string, key: string, binding = 'identity') {
     if (binding !== 'identity' && /^phone-identity$/i.test(id)) throw new Error('Choose a model credential.');
-    if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('Windows could not protect this credential.');
+    if (this.platform === 'linux') throw new Error('Saving credentials on Linux is not supported. Choose a keyless local server.');
+    if (!await safeStorage.isAsyncEncryptionAvailable())
+      throw new Error('Your system could not protect this credential. Unlock the system key store or choose a keyless connection.');
     const encrypted = await safeStorage.encryptStringAsync(credentialPrefix + JSON.stringify({ id, binding, key }));
     await this.#atomic(credentialName(id), encrypted);
   }
@@ -159,6 +183,7 @@ export class Storage {
 
   async key(id: string, binding = 'identity'): Promise<string> {
     if (binding !== 'identity' && /^phone-identity$/i.test(id)) throw new Error('Choose a model credential.');
+    if (this.platform === 'linux') throw new Error('Opening saved credentials on Linux is not supported. Choose a keyless local server.');
     let encrypted: Buffer;
     try { encrypted = await readFile(join(this.#dir, credentialName(id))); }
     catch {
@@ -177,7 +202,7 @@ export class Storage {
       // Bind legacy encrypted records on their first successful read.
       if (legacy || decrypted.shouldReEncrypt) await this.storeKey(id, key, binding);
       return key;
-    } catch { throw new Error('Windows could not unlock this saved credential.'); }
+    } catch { throw new Error('Your system could not unlock this saved credential.'); }
   }
 
   async #atomic(name: string, contents: string | Buffer) {
@@ -188,7 +213,7 @@ export class Storage {
       await writeFile(temp, contents, { flag: 'wx' });
       // On Windows a reader can briefly prevent replacing the history file. Keep the old
       // snapshot intact and retry only the rename, in the original save queue.
-      if (name !== historyName) return await rename(temp, destination);
+      if (name !== historyName && name !== draftsName) return await rename(temp, destination);
       for (let attempt = 0; ; attempt++) {
         try { await this.files.rename(temp, destination); break; }
         catch (error) {

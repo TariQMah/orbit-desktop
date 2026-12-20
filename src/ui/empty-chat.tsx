@@ -1,57 +1,71 @@
+import * as en from './locales/en';
+import { interfaceLanguage, message as uiText } from './locale';
 import { useEffect, useState } from 'react';
 import type { Persona } from '../shared';
-import { greeting, moonPosition } from './horizon';
-import { Icon, iconName, type IconName } from './visuals';
+import { greeting } from './horizon';
+import { Icon, iconName } from './visuals';
 
-const defaults: { icon: IconName; title: string; hint: string; prompt: string; attachment?: boolean }[] = [
-  { icon: 'bulb', title: 'Explain something', hint: 'A term or how something works', prompt: 'Explain ' },
-  { icon: 'edit', title: 'Help me write', hint: 'An email, a message, or a cover letter', prompt: 'Help me write ' },
-  { icon: 'file', title: 'Look at a file', hint: 'Summarize or find the key points', prompt: '', attachment: true },
-  { icon: 'task', title: 'Make a plan', hint: 'A trip, a study week, or a project', prompt: 'Make a plan for ' },
-];
+export type RecentChat = { id: string; title: string; updated: number };
+
+/** "Just now", "12 min ago", "3 h ago", "Yesterday", then the date. */
+export function when(updated: number, now: number): string {
+  const minutes = Math.max(0, Math.round((now - updated) / 60_000));
+  if (minutes < 1) return uiText(en.label_just_now);
+  if (minutes < 60) return uiText(en.label_0_min_ago, minutes);
+  if (minutes < 24 * 60) return uiText(en.label_0_h_ago, Math.round(minutes / 60));
+  if (minutes < 48 * 60) return uiText(en.label_yesterday);
+  return new Date(updated).toLocaleDateString(interfaceLanguage(), { month: 'short', day: 'numeric' });
+}
 
 export function EmptyTask({ hasWorkspace, openFolder }: { hasWorkspace: boolean; openFolder: () => void }) {
   return <div className="welcome task-welcome">
     {hasWorkspace ? <>
-      <h1>What should Orbit do in this folder?</h1>
-      <p>Describe the task below. Type @ to include a file or folder.</p>
+      <h1>{uiText(en.what_should_orbit_do_in_this_folder)}</h1>
+      <p>{uiText(en.describe_the_task_below_type_to_include_a_file)}</p>
     </> : <>
-      <h1>Open a folder to start a task</h1>
-      <p>Give Orbit a project folder so it can help you plan the work.</p>
-      <button className="primary" onClick={openFolder}><Icon name="folder" size={16}/> Open folder</button>
+      <h1>{uiText(en.open_a_folder_to_start_a_task)}</h1>
+      <p>{uiText(en.give_orbit_a_project_folder_so_it_can_help)}</p>
+      <button className="primary" onClick={openFolder}><Icon name="folder" size={16}/>{uiText(en.open_folder)}</button>
     </>}
   </div>;
 }
 
-export function EmptyChat({ persona, name, projectName, setPrompt, attach }: {
+export function EmptyChat({ persona, name, projectName, setPrompt, attach, recent = [], openChat, phonePaired, openPhone }: {
   persona?: Persona; name?: string; projectName?: string; setPrompt: (text: string) => void; attach?: () => void;
+  recent?: RecentChat[]; openChat?: (id: string) => void; phonePaired?: boolean; openPhone?: () => void;
 }) {
   const [date, setDate] = useState(() => new Date());
   useEffect(() => {
     const timer = window.setTimeout(() => setDate(new Date()), 60_000 - Date.now() % 60_000);
     return () => window.clearTimeout(timer);
   }, [date]);
-  const dot = moonPosition(date);
-  const starters = persona?.starters.length ? persona.starters.map(starter => ({
-    ...starter, icon: iconName(starter.icon), attachment: false,
-  })) : defaults;
+  const starters = persona?.starters ?? [];
   return <div className="welcome empty-chat">
-    <svg className="horizon" viewBox="0 0 200 132" aria-hidden="true">
-      <defs>
-        <radialGradient id="moon" cx="30%" cy="25%" r="78%">
-          <stop stopColor="#fff3cf"/><stop offset=".4" stopColor="#ffc05a"/><stop offset="1" stopColor="#c07722"/>
-        </radialGradient>
-      </defs>
-      <circle className="horizon-dot" transform="rotate(-13 100 66)" cx={dot.x} cy={dot.y} r="7" fill="url(#moon)"/>
-    </svg>
     <h1>{greeting(date, name)}</h1>
-    <p>{projectName ? <><strong>{projectName}</strong><br/>Chats here use this project's instructions and files.</>
-      : 'What are we working on?'}</p>
-    {!projectName && <div className="starters">
-      {starters.map(card => <button className="starter" key={card.title}
-        onClick={() => card.attachment && attach ? attach() : setPrompt(card.prompt)}>
-        <Icon name={card.icon} size={16}/><strong>{card.title}</strong><span>{card.hint}</span>
-      </button>)}
-    </div>}
+    {projectName && <p><strong>{projectName}</strong><br/>{uiText(en.chats_here_use_this_project_s_instructions_and_files)}</p>}
+    {!projectName && <>
+      {attach && <button type="button" className="drop-zone" onClick={attach}>
+        <Icon name="image" size={18}/>
+        <span><strong>{uiText(en.drop_screenshots_or_files_anywhere)}</strong>
+          <span>{uiText(en.send_two_hundred_at_once_orbit_reads_them_in)}</span></span>
+      </button>}
+      {starters.length > 0 && <section className="empty-list" aria-label={uiText(en.label_0_prompts, persona?.name)}>
+        <h2>{persona?.name}</h2>
+        {starters.map(card => <button type="button" className="empty-row" key={card.title} onClick={() => setPrompt(card.prompt)}>
+          <Icon name={iconName(card.icon)} size={16}/><span>{card.title}</span><small>{card.hint}</small>
+        </button>)}
+      </section>}
+      {recent.length > 0 && openChat && <section className="empty-list" aria-label={uiText(en.recent_chats)}>
+        <h2>{uiText(en.pick_up_where_you_left_off)}</h2>
+        {recent.slice(0, 3).map(chat => <button type="button" className="empty-row" key={chat.id} onClick={() => openChat(chat.id)}>
+          <Icon name="chat" size={16}/><span>{chat.title || uiText(en.untitled_chat)}</span><small>{when(chat.updated, date.getTime())}</small>
+        </button>)}
+      </section>}
+      {openPhone && <button type="button" className="empty-row phone-link" onClick={openPhone}>
+        <Icon name="phone" size={16}/>
+        <span>{phonePaired ? uiText(en.your_phone_is_paired) : uiText(en.pair_your_phone)}</span>
+        <small>{phonePaired ? uiText(en.chats_you_start_here_continue_there) : uiText(en.scan_a_code_with_orbit_for_android)}</small>
+      </button>}
+    </>}
   </div>;
 }
